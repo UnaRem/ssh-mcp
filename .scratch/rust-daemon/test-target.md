@@ -1,0 +1,38 @@
+# 本机验证靶机（票 02 起使用）
+
+集成测试通过三个环境变量定位靶机，缺任何一个整组跳过：
+
+```sh
+SSH_BRIDGE_TEST_HOST=127.0.0.1:2222
+SSH_BRIDGE_TEST_USER=bridge
+SSH_BRIDGE_TEST_PASSWORD=bridge-test-pw
+SSH_BRIDGE_PASSWORD=bridge-test-pw     # 被测 daemon 读取的密码来源
+```
+
+## 本机搭建（WSL Ubuntu-24.04）
+
+在 Windows 侧执行一次，WSL 的 root 不需要密码：
+
+```sh
+wsl -d Ubuntu-24.04 -u root -- bash -lc '
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq openssh-server
+  id bridge >/dev/null 2>&1 || useradd -m -s /bin/bash bridge
+  echo "bridge:bridge-test-pw" | chpasswd
+  printf "Port 2222\nPasswordAuthentication yes\nKbdInteractiveAuthentication no\nPermitRootLogin no\nUsePAM yes\n" \
+    > /etc/ssh/sshd_config.d/00-bridge.conf
+  systemctl disable --now ssh.socket
+  systemctl enable --now ssh
+'
+```
+
+验证：`ss -ltnp` 看到 2222；Windows 侧 `Test-NetConnection 127.0.0.1 -Port 2222` 为 True
+（WSL2 的 localhost 转发把 WSL 里的监听映射到 Windows 回环）。
+
+注意：WSL 空闲后会挂起，第一次连接可能被拒（`os error 10061`）。跑集成测试前先用
+`wsl -d Ubuntu-24.04 -u root -- systemctl restart ssh` 唤醒并确认监听，否则测试会以 `connect_failed` 失败——
+这是靶机没起，不是被测代码的缺陷。
+
+## CI 对齐
+
+ubuntu runner 上不需要 WSL：直接用同一个 sshd 配置跑在容器或宿主机进程里，端口、用户、密码一致即可，
+测试侧只认环境变量，不关心靶机怎么起。断线注入（票 09）在 CI 上用 `docker kill` 或重启 sshd 实现。

@@ -1,0 +1,9 @@
+//! 常驻 SSH 桥的库入口：配置解析、host key 存储、连接池与 MCP 工具面。
+//!
+//! 二进制入口只负责命令行参数；真正的行为都在这些模块里，测试也经由同一组类型。
+
+pub mod bridge;
+pub mod config;
+pub mod error;
+pub mod known_hosts;
+pub mod ssh;
