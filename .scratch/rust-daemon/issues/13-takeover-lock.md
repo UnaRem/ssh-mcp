@@ -3,7 +3,7 @@
 **What to build:** 人类在观察页按终端粒度接管：该终端进入 `LOCKED_BY_HUMAN`，模型发往它的指令被拒并得到明确原因，
 人类键盘直通；交还后模型立即恢复，其他终端全程不受影响。
 
-**Blocked by:** 12
+**Blocked by:** 12, 16
 
 **Status:** ready-for-agent
 

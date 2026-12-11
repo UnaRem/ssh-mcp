@@ -20,16 +20,21 @@ use tokio::task::JoinHandle;
 
 use crate::config::Target;
 use crate::error::ToolError;
+use crate::screen::ScreenBuffer;
 use crate::ssh::{ConnectionKind, SshPool};
 
 /// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
 pub const DEFAULT_TERMINAL: &str = "main";
 /// 单条命令默认也是最大的等待时间。
 pub const MAX_TIMEOUT_MS: u64 = 5_000;
-/// 每个输出流保留的行数上限，溢出丢最旧的行（票 04 再做屏幕归约）。
+/// 每个输出流保留的行数上限，溢出丢最旧的行；屏幕归约另见 `screen` 模块。
 pub const MAX_BUFFER_LINES: usize = 10_000;
 /// 单次调用最多回给模型的输出字节数；超出只截断并回报真实总量。
 pub const MAX_STREAM_BYTES: usize = 256 * 1024;
+/// 读屏省略 `lines` 时返回的末尾行数。
+pub const DEFAULT_SCREEN_LINES: usize = 100;
+/// 读屏单次可请求的行数上限；更大值只截断不拒绝。
+pub const MAX_SCREEN_LINES_RETURN: usize = 1_000;
 /// 打开远端 shell 并收到首个哨兵的等待上限。
 const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const SENTINEL_TAG: &[u8] = b"\x01MCPEND\x01";
@@ -113,6 +118,19 @@ pub struct HostListing {
     pub host: String,
     pub default_terminal: String,
     pub terminals: Vec<TerminalInfo>,
+}
+
+/// 一次读屏的结果：可见屏幕的末尾或增量视图。
+#[derive(Debug)]
+pub struct ScreenReading {
+    pub terminal: String,
+    pub state: &'static str,
+    /// 本次返回的最后一行序号；没有新行时是当前游标位置。
+    pub cursor: u64,
+    /// 屏幕累计行数（含尚未换行结束的当前行）。
+    pub total_lines: u64,
+    pub text: String,
+    pub line_count: usize,
 }
 
 /// 终端池：`(host, terminal_id)` 两级键。
@@ -249,6 +267,36 @@ impl TerminalPool {
         }
     }
 
+    /// 读取一个终端的可见屏幕。默认终端尚未使用时返回空屏，不为此建立连接；
+    /// 点名一个不存在的终端则是 `unknown_terminal`。
+    pub async fn screen(
+        &self,
+        target: &Target,
+        terminal: Option<&str>,
+        since: Option<u64>,
+        lines: usize,
+    ) -> Result<ScreenReading, ToolError> {
+        let host = self.host(target).await;
+        let state = host.state.lock().await;
+        let id = terminal.unwrap_or(DEFAULT_TERMINAL);
+        match state.terminals.get(id) {
+            Some(terminal) => Ok(terminal.screen(since, lines)),
+            None if id == DEFAULT_TERMINAL => Ok(ScreenReading {
+                terminal: DEFAULT_TERMINAL.to_string(),
+                state: TerminalState::Idle.as_str(),
+                cursor: 0,
+                total_lines: 0,
+                text: String::new(),
+                line_count: 0,
+            }),
+            None => Err(ToolError::UnknownTerminal {
+                host: target.key(),
+                terminal: id.to_string(),
+                terminals: state.infos().iter().map(TerminalInfo::to_json).collect(),
+            }),
+        }
+    }
+
     /// 关闭一个派生终端。默认终端不可关闭。
     pub async fn close(&self, target: &Target, id: &str) -> Result<(), ToolError> {
         let host = self.host(target).await;
@@ -348,6 +396,8 @@ struct Core {
 struct Shared {
     stdout: OutputBuffer,
     stderr: OutputBuffer,
+    /// 可见屏幕：与上面两份字节日志分开，stdout 与 stderr 按到达顺序写入同一份。
+    screen: ScreenBuffer,
     state: TerminalState,
     pwd: Option<String>,
     last_exit_code: Option<i32>,
@@ -362,6 +412,7 @@ impl Shared {
         Self {
             stdout: OutputBuffer::new(),
             stderr: OutputBuffer::new(),
+            screen: ScreenBuffer::new(),
             state: TerminalState::Idle,
             pwd: None,
             last_exit_code: None,
@@ -568,6 +619,20 @@ impl Terminal {
         }
     }
 
+    /// 读取可见屏幕的末尾或增量视图。
+    fn screen(&self, since: Option<u64>, lines: usize) -> ScreenReading {
+        let shared = lock_shared(&self.shared);
+        let page = shared.screen.snapshot(since, lines, MAX_STREAM_BYTES);
+        ScreenReading {
+            terminal: self.id.clone(),
+            state: shared.state.as_str(),
+            cursor: page.cursor,
+            total_lines: page.total_lines,
+            text: page.text,
+            line_count: page.line_count,
+        }
+    }
+
     /// 让远端 shell 正常退出，并停掉读任务。
     async fn close(&self) {
         let mut core = self.core.lock().await;
@@ -653,7 +718,9 @@ async fn reader_loop(
                 }
             }
             ChannelMsg::ExtendedData { data, .. } => {
-                lock_shared(&shared).stderr.push_bytes(data.as_ref());
+                let mut shared = lock_shared(&shared);
+                shared.stderr.push_bytes(data.as_ref());
+                shared.screen.push_bytes(data.as_ref());
             }
             ChannelMsg::ExitStatus {
                 exit_status: status,
@@ -673,6 +740,7 @@ async fn reader_loop(
         let mut shared = lock_shared(&shared);
         if !pending.is_empty() {
             shared.stdout.push_bytes(&pending);
+            shared.screen.push_bytes(&pending);
             pending.clear();
         }
         shared.alive = false;
@@ -701,12 +769,14 @@ fn feed_stdout(
             if safe > 0 {
                 let chunk: Vec<u8> = pending.drain(..safe).collect();
                 shared.stdout.push_bytes(&chunk);
+                shared.screen.push_bytes(&chunk);
             }
             return;
         };
         if index > 0 {
             let chunk: Vec<u8> = pending.drain(..index).collect();
             shared.stdout.push_bytes(&chunk);
+            shared.screen.push_bytes(&chunk);
         }
         let Some(frame) = parse_frame(pending) else {
             // 哨兵还没收全：从哨兵起点留着，等下一块。
@@ -715,6 +785,7 @@ fn feed_stdout(
         if shared.active_nonce.as_deref() != Some(frame.nonce.as_str()) {
             // 只是输出里恰好出现了同样的字节序列：当普通数据，继续往后找。
             shared.stdout.push_bytes(SENTINEL_TAG);
+            shared.screen.push_bytes(SENTINEL_TAG);
             pending.drain(..SENTINEL_TAG.len());
             continue;
         }

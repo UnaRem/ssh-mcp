@@ -1,6 +1,7 @@
 //! MCP 工具面：标准输入输出上的 JSON-RPC 服务。
 //!
-//! 当前暴露两个工具：`terminal_exec`（执行）与 `terminal`（创建 / 列出 / 关闭终端）。
+//! 当前暴露三个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）
+//! 与 `terminal_screen`（读取可见屏幕）。
 //! 命令失败、超时与截断都以结果字段表达，只有请求本身不成立时才返回工具错误。
 
 use std::sync::Arc;
@@ -18,7 +19,9 @@ use crate::config::{SshConfig, default_config_path};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
 use crate::ssh::SshPool;
-use crate::terminal::{MAX_TIMEOUT_MS, TerminalInfo, TerminalPool};
+use crate::terminal::{
+    DEFAULT_SCREEN_LINES, MAX_SCREEN_LINES_RETURN, MAX_TIMEOUT_MS, TerminalInfo, TerminalPool,
+};
 
 /// `terminal_exec` 的参数。`deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -64,6 +67,24 @@ struct TerminalParams {
     terminal: Option<String>,
 }
 
+/// `terminal_screen` 的参数：读取可见屏幕的末尾或增量。
+/// 严格的 `deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("additionalProperties" = false))]
+struct TerminalScreenParams {
+    /// ~/.ssh/config 里的 Host 别名，或 user@host:port 形式的直接目标。
+    host: String,
+    /// 目标终端 id；省略时读该主机的默认终端 `main`。
+    terminal: Option<String>,
+    /// 只返回序号大于该值的行；省略时返回末尾 `lines` 行。
+    #[schemars(range(min = 0))]
+    since_cursor: Option<u64>,
+    /// 末尾返回的行数，默认 100，上限 1000；给 since_cursor 时忽略。
+    #[schemars(range(min = 1, max = 1000))]
+    lines: Option<usize>,
+}
+
 #[derive(Clone)]
 struct SshBridge {
     terminals: TerminalPool,
@@ -95,6 +116,20 @@ impl SshBridge {
         Parameters(params): Parameters<TerminalParams>,
     ) -> Result<CallToolResult, CallToolResult> {
         match self.manage_terminal(params).await {
+            Ok(value) => Ok(structured_ok(value)),
+            Err(error) => Err(structured_error(&error)),
+        }
+    }
+
+    #[tool(
+        name = "terminal_screen",
+        description = "读取终端可见屏幕（不是原始字节日志）：\\r 覆写、CSI/OSC 控制序列与颜色已剥离，stdout 与 stderr 按到达顺序合并。省略 since_cursor 时返回末尾 lines 行（默认 100，上限 1000），cursor 为最后返回行的序号；给 since_cursor 只返回序号更大的新增行，此时 lines 被忽略。cursor 跨调用单调递增、不重置；total_lines 是屏幕累计行数，环形缓冲溢出也不回退。已知限制：全屏 TUI 的行级光标移动未完整模拟。Keywords: ssh, terminal, screen, cursor, tail, incremental"
+    )]
+    async fn terminal_screen(
+        &self,
+        Parameters(params): Parameters<TerminalScreenParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        match self.read_screen(params).await {
             Ok(value) => Ok(structured_ok(value)),
             Err(error) => Err(structured_error(&error)),
         }
@@ -213,6 +248,38 @@ impl SshBridge {
             }
         }
     }
+
+    /// 读取可见屏幕。`since_cursor` 决定增量还是末尾；`lines` 只在末尾模式生效。
+    async fn read_screen(&self, params: TerminalScreenParams) -> Result<Value, ToolError> {
+        let lines = match params.lines {
+            None => DEFAULT_SCREEN_LINES,
+            Some(0) => {
+                return Err(ToolError::BadInput(
+                    "lines 必须大于 0；省略时默认 100".to_string(),
+                ));
+            }
+            Some(requested) => requested.min(MAX_SCREEN_LINES_RETURN),
+        };
+        let target = self.config.resolve(&params.host)?;
+        let reading = self
+            .terminals
+            .screen(
+                &target,
+                params.terminal.as_deref(),
+                params.since_cursor,
+                lines,
+            )
+            .await?;
+        Ok(json!({
+            "ok": true,
+            "terminal": reading.terminal,
+            "state": reading.state,
+            "cursor": reading.cursor,
+            "total_lines": reading.total_lines,
+            "text": reading.text,
+            "line_count": reading.line_count,
+        }))
+    }
 }
 
 fn terminal_created(info: &TerminalInfo, host: &str) -> Value {
@@ -300,7 +367,7 @@ mod tests {
         let tools = SshBridge::tool_router().list_all();
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["terminal", "terminal_exec"]);
+        assert_eq!(names, ["terminal", "terminal_exec", "terminal_screen"]);
 
         let exec = tool_by_name("terminal_exec");
         assert_eq!(
@@ -322,6 +389,18 @@ mod tests {
         assert_eq!(required_names(&terminal), ["host", "op"]);
         assert_eq!(
             terminal.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "未知参数必须在 schema 层被拒绝"
+        );
+
+        let screen = tool_by_name("terminal_screen");
+        assert_eq!(
+            parameter_names(&screen),
+            ["host", "lines", "since_cursor", "terminal"]
+        );
+        assert_eq!(required_names(&screen), ["host"]);
+        assert_eq!(
+            screen.input_schema.get("additionalProperties"),
             Some(&Value::Bool(false)),
             "未知参数必须在 schema 层被拒绝"
         );
@@ -378,5 +457,16 @@ mod tests {
             "op": "restart",
         }))
         .expect_err("未知 op 必须反序列化失败");
+
+        let error = serde_json::from_value::<TerminalScreenParams>(json!({
+            "host": "example",
+            "since_cursor": 1,
+            "unexpected": true,
+        }))
+        .expect_err("terminal_screen 的未知参数必须反序列化失败");
+        assert!(
+            error.to_string().contains("unknown field"),
+            "错误应明确指出未知字段：{error}"
+        );
     }
 }

@@ -201,6 +201,27 @@ impl Mcp {
         self.call("terminal", arguments)
     }
 
+    /// 调 `terminal_screen`；不带的参数就不出现在请求里。
+    fn screen(
+        &mut self,
+        host: &str,
+        terminal: Option<&str>,
+        since_cursor: Option<u64>,
+        lines: Option<usize>,
+    ) -> Value {
+        let mut arguments = json!({ "host": host });
+        if let Some(terminal) = terminal {
+            arguments["terminal"] = json!(terminal);
+        }
+        if let Some(since_cursor) = since_cursor {
+            arguments["since_cursor"] = json!(since_cursor);
+        }
+        if let Some(lines) = lines {
+            arguments["lines"] = json!(lines);
+        }
+        self.call("terminal_screen", arguments)
+    }
+
     fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
@@ -273,7 +294,11 @@ fn tool_contract_is_served_over_stdio() {
         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["terminal", "terminal_exec"], "工具名集合被锁死");
+    assert_eq!(
+        names,
+        ["terminal", "terminal_exec", "terminal_screen"],
+        "工具名集合被锁死"
+    );
 
     let exec = tool_by_name(tools, "terminal_exec");
     let schema = exec.get("inputSchema").expect("工具应带 inputSchema");
@@ -322,6 +347,35 @@ fn tool_contract_is_served_over_stdio() {
         .collect();
     required.sort_unstable();
     assert_eq!(required, ["host", "op"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "未知参数必须在 schema 层被拒绝"
+    );
+
+    let screen = tool_by_name(tools, "terminal_screen");
+    let schema = screen
+        .get("inputSchema")
+        .expect("terminal_screen 工具应带 inputSchema");
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("terminal_screen inputSchema 应有 properties");
+    let mut parameter_names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    parameter_names.sort_unstable();
+    assert_eq!(
+        parameter_names,
+        ["host", "lines", "since_cursor", "terminal"]
+    );
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("terminal_screen inputSchema 应有 required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["host"]);
     assert_eq!(
         schema.get("additionalProperties"),
         Some(&Value::Bool(false)),
@@ -384,6 +438,19 @@ fn unknown_parameter_is_rejected_and_unknown_host_lists_aliases() {
         rejected.get("isError").and_then(Value::as_bool),
         Some(true),
         "terminal 的未知参数必须被拒绝：{rejected}"
+    );
+
+    let rejected = mcp.call(
+        "terminal_screen",
+        json!({
+            "host": "127.0.0.1",
+            "unexpected": true
+        }),
+    );
+    assert_eq!(
+        rejected.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "terminal_screen 的未知参数必须被拒绝：{rejected}"
     );
 }
 
@@ -902,5 +969,169 @@ fn stdout_and_stderr_are_separate() {
     assert_eq!(
         payload.get("stderr").and_then(Value::as_str),
         Some("err-line\n")
+    );
+}
+
+/// 从读屏结果里取 `text`。
+fn screen_text(result: &Value) -> &str {
+    assert_not_error(result);
+    structured(result)
+        .get("text")
+        .and_then(Value::as_str)
+        .expect("读屏结果应带 text")
+}
+
+fn cursor_of(result: &Value) -> u64 {
+    structured(result)
+        .get("cursor")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| panic!("读屏结果应带 cursor：{result}"))
+}
+
+#[test]
+fn screen_collapses_carriage_return_progress_bar() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    let executed = mcp.exec(&target.spec(), "printf '10%%\\r50%%\\r100%%\\n'", None);
+    assert_not_error(&executed);
+    assert!(
+        stdout_of(&executed).contains('\r'),
+        "原始 stdout 仍应保留 \\r：{:?}",
+        stdout_of(&executed)
+    );
+
+    let screen = mcp.screen(&target.spec(), None, None, None);
+    assert_not_error(&screen);
+    let payload = structured(&screen);
+    assert_eq!(
+        payload.get("text").and_then(Value::as_str),
+        Some("100%\n"),
+        "进度条应只保留最终可见行：{payload}"
+    );
+    assert_eq!(payload.get("line_count"), Some(&json!(1)));
+    assert_eq!(payload.get("cursor"), Some(&json!(1)));
+    assert_eq!(payload.get("total_lines"), Some(&json!(1)));
+    assert_eq!(
+        payload.get("terminal").and_then(Value::as_str),
+        Some("main")
+    );
+    assert_eq!(payload.get("state").and_then(Value::as_str), Some("IDLE"));
+    let rendered = serde_json::to_string(payload).expect("读屏结果可序列化");
+    assert!(
+        !rendered.contains("\\r") && !rendered.contains("\\u001b"),
+        "读屏返回体不得含裸控制序列：{rendered}"
+    );
+}
+
+#[test]
+fn screen_strips_color_sequences() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    assert_not_error(&mcp.exec(&target.spec(), "printf '\\033[31mred\\033[0m\\n'", None));
+    let screen = mcp.screen(&target.spec(), None, None, None);
+    assert_eq!(screen_text(&screen), "red\n");
+    assert_eq!(structured(&screen).get("line_count"), Some(&json!(1)));
+}
+
+#[test]
+fn screen_merges_stdout_and_stderr_in_arrival_order() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    assert_not_error(&mcp.exec(
+        &target.spec(),
+        "printf 'out-line\\n'; printf 'err-line\\n' >&2",
+        None,
+    ));
+    let screen = mcp.screen(&target.spec(), None, None, None);
+    assert_eq!(screen_text(&screen), "out-line\nerr-line\n");
+    assert_eq!(structured(&screen).get("line_count"), Some(&json!(2)));
+}
+
+#[test]
+fn screen_cursor_is_monotonic_and_incremental() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let before = mcp.screen(&host, None, None, None);
+    assert_not_error(&before);
+    let start = cursor_of(&before);
+
+    assert_not_error(&mcp.exec(&host, "echo a; echo b", None));
+    let incremental = mcp.screen(&host, None, Some(start), None);
+    assert_eq!(screen_text(&incremental), "a\nb\n");
+    let payload = structured(&incremental);
+    assert_eq!(payload.get("line_count"), Some(&json!(2)));
+    let cursor = cursor_of(&incremental);
+    assert!(cursor > start, "游标必须单调递增：{start} -> {cursor}");
+    let total = payload
+        .get("total_lines")
+        .and_then(Value::as_u64)
+        .expect("读屏结果应带 total_lines");
+    assert!(
+        total >= cursor,
+        "total_lines 应不小于最后一行序号：{total} vs {cursor}"
+    );
+
+    let replay = mcp.screen(&host, None, Some(cursor), None);
+    assert_eq!(screen_text(&replay), "", "旧游标不重复给已读的行");
+    assert_eq!(cursor_of(&replay), cursor, "没有新行时游标停在原处");
+
+    assert_not_error(&mcp.exec(&host, "echo c", None));
+    let next = mcp.screen(&host, None, Some(cursor), None);
+    assert_eq!(screen_text(&next), "c\n");
+    assert!(
+        cursor_of(&next) > cursor,
+        "新行必须带来更大的游标：{} -> {}",
+        cursor,
+        cursor_of(&next)
+    );
+}
+
+#[test]
+fn screen_tail_honours_lines_limit() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    assert_not_error(&mcp.exec(&target.spec(), "printf 'l1\\nl2\\nl3\\n'", None));
+    let screen = mcp.screen(&target.spec(), None, None, Some(2));
+    assert_eq!(screen_text(&screen), "l2\nl3\n");
+    let payload = structured(&screen);
+    assert_eq!(payload.get("line_count"), Some(&json!(2)));
+    assert_eq!(payload.get("cursor"), Some(&json!(3)));
+    assert_eq!(payload.get("total_lines"), Some(&json!(3)));
+}
+
+#[test]
+fn screen_of_unknown_terminal_is_a_tool_error() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    let ghost = mcp.screen(&target.spec(), Some("ghost"), None, None);
+    assert!(is_error(&ghost), "未知终端的读屏应是工具错误：{ghost}");
+    assert_eq!(
+        structured(&ghost).get("code").and_then(Value::as_str),
+        Some("unknown_terminal")
     );
 }
