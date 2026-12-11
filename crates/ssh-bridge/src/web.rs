@@ -32,8 +32,18 @@
 //!   终端各推一条 `snapshot` + `state`；之后新出现的终端自动补发同样两帧。
 //! - `{"type":"subscribe","terminal":"main"}`：只订阅该 id 的终端；若多个主机的终端
 //!   同名，必须再加 `"host":"user@host:port"` 消歧。
+//! - `{"type":"takeover","terminal":"main","host":"user@host:port"}`：人类接管该终端，
+//!   它进入 `LOCKED_BY_HUMAN`：模型侧的 `terminal_exec` / `terminal_input` /
+//!   `terminal_wait` 一律返回 `locked_by_human` 且不执行，只读操作照旧。`host` 省略时
+//!   要求终端 id 全局唯一。
+//! - `{"type":"release","terminal":"main","host":"..."}`：交还该终端，状态回到真实的
+//!   `IDLE` / `RUNNING`，模型下一条指令立即恢复，不需要重建终端。
+//! - `{"type":"input","terminal":"main","host":"...","data":"y\n"}`：人类键盘输入，原样
+//!   写入该终端当前命令的 stdin（复用与 `terminal_input` 相同的 FIFO 通道）。只有被
+//!   接管的终端接受输入；未被接管时回 error 且不转发。终端 IDLE（没有运行中的命令）时
+//!   同样拒绝，输入不排队、不会变成下一条命令。
 //! - 其它帧被忽略并回一帧 `{"type":"error","message":"..."}`。
-//! - 本页是只读观察器：任何输入类帧都不会被转发到远端（接管留给票 13）。
+//! - 默认仍是只读观察器：在 takeover 之前，任何输入类帧都不会被转发到远端。
 //!
 //! 服务端 → 客户端：
 //!
@@ -48,7 +58,8 @@
 //!   `partial=true` 标出，客户端应覆盖自己的尾部而不是追加新行。`cursor` 随事件
 //!   单调前进或保持不变（只更新当前行时不变）。推荐沿用事件里的 `cursor` 作为下一次
 //!   重连/校验的起点。
-//! - `{"type":"state","host","terminal","state"}`：终端状态变化（`IDLE` / `RUNNING`）。
+//! - `{"type":"state","host","terminal","state"}`：终端状态变化（`IDLE` / `RUNNING` /
+//!   `LOCKED_BY_HUMAN`）。接管与交还都会向所有订阅者广播一帧。
 //! - `{"type":"error","message"}`：订阅参数不成立等请求错误。
 //!
 //! # 一致性
@@ -60,10 +71,16 @@
 //!
 //! # 已知限制
 //!
-//! 没有鉴权；默认只绑回环地址，改成非回环地址等于把只读内容暴露给该网段。Web 页
-//! 不做输入接管（票 13），也不模拟全屏 TUI，只展示 [`crate::screen`] 归约后的行。
+//! 没有鉴权；默认只绑回环地址，改成非回环地址等于把内容（以及接管后的键盘输入）
+//! 暴露给该网段。接管是终端级的：只管被点名的那一个终端，其它终端照旧由模型操作。
+//! 人类输入写的是当前命令的 stdin，没有 PTY，因此 `Ctrl+C` 只是一段字节而不是信号；
+//! 需要中断时请用模型侧的 `terminal_input` `keys=["ctrl-c"]`。终端 IDLE 时没有输入
+//! 通道，人类输入会被拒绝；接管状态随着终端销毁（连接换代、关闭）一起消失。页面也
+//! 不模拟全屏 TUI，只展示 [`crate::screen`] 归约后的行。
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use axum::Router;
@@ -199,12 +216,15 @@ pub struct FeedDelta {
     pub partial: bool,
 }
 
+/// 人类输入返回的将来；trait 对象需要装箱的 future。
+pub type HumanInputFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, String>> + Send + 'a>>;
+
 /// 观察页从一个终端读取数据的接口。终端池为每个终端注册一份实现；
 /// 测试可以注册自己的实现，从而不依赖 SSH 靶机。
 pub trait TerminalFeed: Send + Sync {
     /// 终端身份。
     fn info(&self) -> FeedInfo;
-    /// 当前状态字符串（`IDLE` / `RUNNING`）。
+    /// 当前对外状态（`IDLE` / `RUNNING` / `LOCKED_BY_HUMAN`）。
     fn state(&self) -> String;
     /// 取最近 `max_lines` 行的历史视图。
     fn snapshot(&self, max_lines: usize) -> FeedSnapshot;
@@ -212,6 +232,27 @@ pub trait TerminalFeed: Send + Sync {
     fn delta_since(&self, cursor: u64) -> FeedDelta;
     /// 订阅变化通知；每次屏幕或状态变化都会推进该 watch 的版本号。
     fn changes(&self) -> watch::Receiver<u64>;
+    /// 人类接管该终端；成功后 `state()` 应开始返回 `LOCKED_BY_HUMAN` 并推进版本号。
+    /// 默认实现表示该数据源不支持接管。
+    fn takeover(&self) -> Result<(), String> {
+        Err(format!("终端 {} 不支持人类接管", self.info().terminal))
+    }
+    /// 人类交还该终端；成功后 `state()` 回到真实的 IDLE / RUNNING。
+    fn release(&self) -> Result<(), String> {
+        Err(format!(
+            "终端 {} 不支持人类接管，因此也无从交还",
+            self.info().terminal
+        ))
+    }
+    /// 当前是否处于人类接管状态。
+    fn locked_by_human(&self) -> bool {
+        false
+    }
+    /// 人类键盘输入：写入该终端当前命令的 stdin。默认实现表示不支持。
+    fn human_input<'a>(&'a self, _data: &'a str) -> HumanInputFuture<'a> {
+        let message = format!("终端 {} 不支持人类输入", self.info().terminal);
+        Box::pin(async move { Err(message) })
+    }
 }
 
 type TerminalKey = (String, String);
@@ -435,13 +476,15 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| run_client(socket, observer))
 }
 
-/// 客户端订阅命令。`type` 不是 `subscribe` 时由调用方回错误。
+/// 客户端命令。除 `subscribe` 外还有 `takeover` / `release` / `input`；
+/// `data` 只对 `input` 有意义。
 #[derive(Debug, Deserialize)]
 struct ClientCommand {
     #[serde(rename = "type")]
     kind: String,
     terminal: Option<String>,
     host: Option<String>,
+    data: Option<String>,
 }
 
 /// 一个 WS 连接内的单终端订阅状态。
@@ -499,7 +542,9 @@ async fn run_client(socket: WebSocket, observer: Observer) {
                             }
                         };
                         if command.kind != "subscribe" {
-                            if send_error(&mut sink, format!("不支持的命令：{}", command.kind)).await.is_err() {
+                            if let Err(message) = run_command(&observer, &command).await
+                                && send_error(&mut sink, message).await.is_err()
+                            {
                                 break;
                             }
                             continue;
@@ -588,6 +633,46 @@ async fn run_client(socket: WebSocket, observer: Observer) {
 }
 
 type WsSink = SplitSink<WebSocket, Message>;
+
+/// 处理订阅之外的命令：接管 / 交还 / 人类输入。错误以可读文案返回给该连接，
+/// 不影响其它连接；成功时不额外回帧，状态变化经由 `state` 事件广播。
+async fn run_command(observer: &Observer, command: &ClientCommand) -> Result<(), String> {
+    match command.kind.as_str() {
+        "takeover" | "release" => {
+            let terminal = command
+                .terminal
+                .as_deref()
+                .ok_or_else(|| format!("{} 需要 terminal 参数", command.kind))?;
+            let feed = observer.lookup(terminal, command.host.as_deref())?;
+            if command.kind == "takeover" {
+                feed.takeover()
+            } else {
+                feed.release()
+            }
+        }
+        "input" => {
+            let terminal = command
+                .terminal
+                .as_deref()
+                .ok_or_else(|| "input 需要 terminal 参数".to_string())?;
+            let data = command
+                .data
+                .as_deref()
+                .ok_or_else(|| "input 需要 data 字段".to_string())?;
+            if data.is_empty() {
+                return Err("input 的 data 不能为空；要发送换行请显式传 \"\\n\"".to_string());
+            }
+            let feed = observer.lookup(terminal, command.host.as_deref())?;
+            if !feed.locked_by_human() {
+                return Err(format!(
+                    "终端 {terminal} 未被人类接管；观察页默认只读，键盘输入不会转发"
+                ));
+            }
+            feed.human_input(data).await.map(|_| ())
+        }
+        other => Err(format!("不支持的命令：{other}")),
+    }
+}
 
 /// 下发 snapshot 与当前状态，并登记订阅。
 async fn subscribe_one(
@@ -723,6 +808,16 @@ const INDEX_HTML: &str = r#"<!doctype html>
   .tab .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
               background: #57c98a; margin-right: 6px; vertical-align: 1px; }
   .tab.running .dot { background: #e3b341; }
+  .tabwrap { display: inline-flex; align-items: stretch; }
+  .tabwrap .tab { border-radius: 5px 0 0 0; }
+  .tabwrap .lock { padding: 5px 8px; border: 1px solid #2a2e37; border-bottom: none; border-left: none;
+                   border-radius: 0 5px 0 0; background: #181b22; color: #8d93a1;
+                   cursor: pointer; font-size: 11px; white-space: nowrap; }
+  .tabwrap .lock:hover { color: #d7dae0; }
+  .tabwrap.locked .tab { color: #ffb86b; border-color: #6b4a1f; }
+  .tabwrap.locked .lock { color: #111318; background: #ffb86b; border-color: #6b4a1f; }
+  .tabwrap.locked .dot { background: #ffb86b; }
+  #hint { margin-left: auto; color: #8d93a1; font-size: 12px; font-family: system-ui, sans-serif; }
   #empty { padding: 20px; color: #8d93a1; font-family: system-ui, sans-serif; }
   main { flex: 1; min-height: 0; }
   pre { margin: 0; padding: 10px 12px; white-space: pre-wrap; word-break: break-word;
@@ -733,6 +828,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
 <header>
   <h1>ssh-bridge 观察页</h1>
   <span id="status">连接中…</span>
+  <span id="hint"></span>
 </header>
 <nav id="tabs"></nav>
 <div id="empty">等待终端…</div>
@@ -744,23 +840,60 @@ const INDEX_HTML: &str = r#"<!doctype html>
   const screenEl = document.getElementById("screen");
   const emptyEl = document.getElementById("empty");
   const statusEl = document.getElementById("status");
-  const terminals = new Map(); // key -> {info, lines, partial, tab}
+  const hintEl = document.getElementById("hint");
+  const terminals = new Map(); // key -> {info, lines, partial, tab, lock, wrap}
   let active = null;
   let socket = null;
 
   const keyOf = (t) => `${t.host}\u0000${t.terminal}`;
   const labelOf = (t) => (t.label ? `${t.label} (${t.terminal})` : t.terminal) + " · " + t.host;
+  const stateOf = (terminal) => terminal.info.state || "IDLE";
+  const isLocked = (terminal) => stateOf(terminal) === "LOCKED_BY_HUMAN";
+
+  function send(command) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command));
+  }
+
+  function toggleTakeover(terminal) {
+    send({
+      type: isLocked(terminal) ? "release" : "takeover",
+      host: terminal.info.host,
+      terminal: terminal.info.terminal,
+    });
+  }
+
+  function sendInput(terminal, data) {
+    if (!isLocked(terminal) || !data) return;
+    send({
+      type: "input",
+      host: terminal.info.host,
+      terminal: terminal.info.terminal,
+      data,
+    });
+  }
 
   function ensureTerminal(info) {
     const key = keyOf(info);
     let terminal = terminals.get(key);
     if (!terminal) {
+      const wrap = document.createElement("span");
+      wrap.className = "tabwrap";
       const tab = document.createElement("button");
       tab.className = "tab";
       tab.addEventListener("click", () => { active = key; render(); });
-      terminal = { info, lines: [], partial: null, tab };
+      const lock = document.createElement("button");
+      lock.className = "lock";
+      lock.title = "接管该终端：接管后模型的指令会被拒绝，键盘输入直通";
+      lock.addEventListener("click", (event) => {
+        event.stopPropagation();
+        active = key;
+        toggleTakeover(terminal);
+      });
+      wrap.appendChild(tab);
+      wrap.appendChild(lock);
+      terminal = { info, lines: [], partial: null, tab, lock, wrap };
       terminals.set(key, terminal);
-      tabsEl.appendChild(tab);
+      tabsEl.appendChild(wrap);
       if (active === null) active = key;
     } else {
       terminal.info = Object.assign(terminal.info, info);
@@ -775,10 +908,14 @@ const INDEX_HTML: &str = r#"<!doctype html>
 
   function render() {
     for (const [key, terminal] of terminals) {
+      const locked = isLocked(terminal);
       terminal.tab.classList.toggle("active", key === active);
-      terminal.tab.classList.toggle("running", terminal.info.state === "RUNNING");
+      terminal.tab.classList.toggle("running", !locked && terminal.info.state === "RUNNING");
+      terminal.wrap.classList.toggle("locked", locked);
+      terminal.lock.textContent = locked ? "交还" : "接管";
     }
     const terminal = active === null ? null : terminals.get(active);
+    hintEl.textContent = terminal && isLocked(terminal) ? "已接管：键盘输入直通该终端" : "";
     if (!terminal) {
       screenEl.hidden = true;
       emptyEl.hidden = false;
@@ -794,6 +931,24 @@ const INDEX_HTML: &str = r#"<!doctype html>
     screenEl.textContent = text;
     if (nearBottom) screenEl.scrollTop = screenEl.scrollHeight;
   }
+
+  // 只有被接管的终端接受键盘：可打印字符、Enter / Tab / Backspace / Escape 与 Ctrl+C。
+  // 输入原样写入当前命令的 stdin（没有 PTY，Ctrl+C 只是一段字节）。
+  document.addEventListener("keydown", (event) => {
+    const terminal = active === null ? null : terminals.get(active);
+    if (!terminal || !isLocked(terminal) || event.isComposing) return;
+    const special = { Enter: "\n", Tab: "\t", Backspace: "\u007f", Escape: "\u001b" };
+    let data = null;
+    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "c") {
+      data = "\u0003";
+    } else if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+      if (Object.prototype.hasOwnProperty.call(special, event.key)) data = special[event.key];
+      else if (event.key.length === 1) data = event.key;
+    }
+    if (data === null) return;
+    event.preventDefault();
+    sendInput(terminal, data);
+  });
 
   function applySnapshot(event) {
     const terminal = ensureTerminal({ host: event.host, terminal: event.terminal });
@@ -821,7 +976,7 @@ const INDEX_HTML: &str = r#"<!doctype html>
     const protocol = location.protocol === "https:" ? "wss" : "ws";
     socket = new WebSocket(`${protocol}://${location.host}/ws`);
     socket.addEventListener("open", () => {
-      statusEl.textContent = "已连接（只读）";
+      statusEl.textContent = "已连接";
       statusEl.classList.add("online");
       socket.send(JSON.stringify({ type: "subscribe" }));
     });

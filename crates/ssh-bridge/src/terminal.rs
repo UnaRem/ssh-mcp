@@ -39,10 +39,15 @@ use crate::error::ToolError;
 use crate::screen::ScreenBuffer;
 use crate::scrollback::{ScrollbackSettings, SpillWriter};
 use crate::ssh::{ConnectionGuard, ConnectionKind, SshPool, TerminalChannel};
-use crate::web::{FeedDelta, FeedInfo, FeedSnapshot, Observer, SNAPSHOT_MAX_BYTES, TerminalFeed};
+use crate::web::{
+    FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, SNAPSHOT_MAX_BYTES, TerminalFeed,
+};
 
 /// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
 pub const DEFAULT_TERMINAL: &str = "main";
+/// 人类接管时的对外状态字符串；真实的 IDLE / RUNNING 仍记在共享状态里，
+/// 接管只是盖在它上面的一层，交还后立刻回到真实状态。
+pub const LOCKED_BY_HUMAN_STATE: &str = "LOCKED_BY_HUMAN";
 /// 单条命令默认也是最大的等待时间。
 pub const MAX_TIMEOUT_MS: u64 = 5_000;
 /// 单次调用最多回给模型的输出字节数；超出只截断并回报真实总量。
@@ -91,7 +96,8 @@ const FIFO_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// FIFO 探测成功时远端 `printf` 的标记。
 const FIFO_PROBE_MARKER: &str = "SSHFIFO_OK";
 
-/// 终端状态。票 03 只有空闲与在跑；接管与重置状态由后续票扩展。
+/// 终端状态。这里只记录真实的执行状态；人类接管是盖在它之上的标志，
+/// 对外统一报 `LOCKED_BY_HUMAN`（见 [`LOCKED_BY_HUMAN_STATE`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalState {
     Idle,
@@ -241,6 +247,8 @@ pub struct HostListing {
 pub struct ScreenReading {
     pub terminal: String,
     pub state: &'static str,
+    /// 是否被人类接管；接管期间 `state` 是 `LOCKED_BY_HUMAN`，读屏本身不受影响。
+    pub locked_by_human: bool,
     /// 本次返回的最后一行序号；没有新行时是当前游标位置。
     pub cursor: u64,
     /// 屏幕累计行数（含尚未换行结束的当前行）。
@@ -626,6 +634,7 @@ impl TerminalPool {
             None if id == DEFAULT_TERMINAL => Ok(ScreenReading {
                 terminal: DEFAULT_TERMINAL.to_string(),
                 state: TerminalState::Idle.as_str(),
+                locked_by_human: false,
                 cursor: 0,
                 total_lines: 0,
                 text: String::new(),
@@ -747,9 +756,6 @@ struct Terminal {
     /// 远端 FIFO 是否可用（`mkfifo` 成功）；不可用时命令退回 `< /dev/null`。
     /// shell 启动后探测一次再置位，因此用原子量而不是普通字段。
     fifo_ready: AtomicBool,
-    /// 当前命令的 stdin 写端；命令开始时打开，帧到达或 `ctrl-d` 时关闭。
-    /// 用 `Arc` 是为了把写操作放到锁外，避免慢写把读任务或并发的输入调用堵住。
-    input: Arc<Mutex<Option<Arc<InputSink>>>>,
 }
 
 impl Drop for Terminal {
@@ -859,6 +865,11 @@ struct Shared {
     /// 可见屏幕：与上面两份字节日志分开，stdout 与 stderr 按到达顺序写入同一份。
     screen: ScreenBuffer,
     state: TerminalState,
+    /// 人类是否在观察页接管了这个终端。它盖在 `state` 之上：对外状态变成
+    /// `LOCKED_BY_HUMAN`，模型侧的 exec / input / wait 一律被拒，只读操作照旧。
+    locked_by_human: bool,
+    /// 当前命令的 stdin 写端；模型的 `terminal_input` 与人类键盘共用这一条 FIFO 通道。
+    input: Arc<Mutex<Option<Arc<InputSink>>>>,
     pwd: Option<String>,
     last_exit_code: Option<i32>,
     alive: bool,
@@ -897,6 +908,8 @@ impl Shared {
             ),
             screen: ScreenBuffer::new(),
             state: TerminalState::Idle,
+            locked_by_human: false,
+            input: Arc::new(Mutex::new(None)),
             pwd: None,
             last_exit_code: None,
             alive: true,
@@ -944,6 +957,16 @@ impl Shared {
     fn bump(&mut self) {
         let next = *self.revision.borrow() + 1;
         let _ = self.revision.send(next);
+    }
+
+    /// 对外状态：被人类接管时统一报 `LOCKED_BY_HUMAN`，否则是真实的 IDLE / RUNNING。
+    /// 内部判定（能否执行、能否写输入）仍用 `state`，接管只影响对外呈现与模型入口。
+    fn reported_state(&self) -> &'static str {
+        if self.locked_by_human {
+            LOCKED_BY_HUMAN_STATE
+        } else {
+            self.state.as_str()
+        }
     }
 }
 
@@ -1004,7 +1027,7 @@ impl Terminal {
             .and_then(|credentials| credentials.sudo_password)
             .map(Arc::new);
         let fifo = FifoPaths::new(&new_nonce());
-        let input: Arc<Mutex<Option<Arc<InputSink>>>> = Arc::new(Mutex::new(None));
+        let input = lock_shared(&shared).input.clone();
         let (sender, receiver) = unbounded_channel();
         let reader = tokio::spawn(reader_loop(
             read_half,
@@ -1030,7 +1053,6 @@ impl Terminal {
             feed: StdMutex::new(None),
             fifo,
             fifo_ready: AtomicBool::new(false),
-            input,
         });
         if let Err(error) = terminal.start_shell().await {
             terminal.shutdown().await;
@@ -1147,15 +1169,34 @@ impl Terminal {
 
     /// 关掉当前命令的 stdin 写端；没打开过时什么也不做。
     async fn close_input(&self) {
-        let sink = self.input.lock().await.take();
+        let sink = self.input_slot().lock().await.take();
         if let Some(sink) = sink {
             sink.finish().await;
         }
     }
 
+    /// 共享状态里的输入通道；模型输入、ctrl-c 之外的 EOF 与人类键盘共用这一条。
+    fn input_slot(&self) -> Arc<Mutex<Option<Arc<InputSink>>>> {
+        lock_shared(&self.shared).input.clone()
+    }
+
+    /// 人类接管期间拒绝模型侧的指令。只读操作（列表、读屏）不经这里，照常可用。
+    fn require_unlocked(&self, action: &str) -> Result<(), ToolError> {
+        if lock_shared(&self.shared).locked_by_human {
+            return Err(ToolError::LockedByHuman {
+                host: self.target.key(),
+                terminal: self.id.clone(),
+                reason: format!(
+                    "人类已在观察页接管这个终端；{action}没有发往远端，交还（release）后再试"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// 取出当前命令的写端；调用方在锁外完成可能阻塞的写入。
     async fn current_input(&self) -> Option<Arc<InputSink>> {
-        self.input.lock().await.clone()
+        self.input_slot().lock().await.clone()
     }
 
     /// 命令没发出去时的回滚：状态退回 IDLE，并释放输入通道，便于重连后重放。
@@ -1194,6 +1235,7 @@ impl Terminal {
 
     /// 把字节原样写进当前命令的 stdin（不追加换行）。
     async fn write_input(&self, data: &str) -> Result<usize, ToolError> {
+        self.require_unlocked("terminal_input")?;
         self.require_running("发送输入")?;
         let Some(sink) = self.current_input().await else {
             return Err(ToolError::BadInput(format!(
@@ -1218,8 +1260,9 @@ impl Terminal {
 
     /// 关闭当前命令的 stdin 写端，让远端读到 EOF（`ctrl-d`）。
     async fn send_eof(&self) -> Result<(), ToolError> {
+        self.require_unlocked("terminal_input")?;
         self.require_running("关闭输入")?;
-        let sink = self.input.lock().await.take();
+        let sink = self.input_slot().lock().await.take();
         let Some(sink) = sink else {
             return Err(ToolError::BadInput(format!(
                 "终端 {} 当前命令已经没有可关闭的输入通道",
@@ -1233,6 +1276,7 @@ impl Terminal {
     /// 向远端 shell 所在进程组发 SIGINT。shell 启动时装了 INT 陷阱，
     /// 自身不会被信号带走，能继续读命令并打印哨兵。
     async fn interrupt(&self) -> Result<(), ToolError> {
+        self.require_unlocked("terminal_input")?;
         self.require_running("中断命令")?;
         if self.connection.is_closed() {
             return Err(self.lost_error("连接已被对端关闭".to_string()));
@@ -1309,9 +1353,9 @@ kill -INT -- -\"$g\"",
         }
     }
 
-    /// 当前状态（IDLE / RUNNING）。
+    /// 当前对外状态（IDLE / RUNNING / LOCKED_BY_HUMAN）。
     fn state(&self) -> &'static str {
-        lock_shared(&self.shared).state.as_str()
+        lock_shared(&self.shared).reported_state()
     }
 
     fn info(&self) -> TerminalInfo {
@@ -1319,12 +1363,12 @@ kill -INT -- -\"$g\"",
         TerminalInfo {
             terminal: self.id.clone(),
             label: self.label.clone(),
-            state: shared.state.as_str(),
+            state: shared.reported_state(),
             pwd: shared.pwd.clone(),
             last_exit_code: shared.last_exit_code,
             is_default: self.id == DEFAULT_TERMINAL,
             alive: shared.alive,
-            locked_by_human: false,
+            locked_by_human: shared.locked_by_human,
         }
     }
 
@@ -1381,6 +1425,10 @@ kill -INT -- -\"$g\"",
         timeout: std::time::Duration,
     ) -> Result<ExecOutcome, ExecError> {
         let started = std::time::Instant::now();
+        // 人类接管优先于一切：不建连、不发送、不重放。
+        if let Err(error) = self.require_unlocked("terminal_exec") {
+            return Err(ExecError::Tool(error));
+        }
         if self.connection.is_closed() {
             return Err(ExecError::NotSent(
                 self.lost_error("连接已被对端关闭".to_string()),
@@ -1433,7 +1481,7 @@ kill -INT -- -\"$g\"",
             shared.bump();
             (shared.stdout.next_seq(), shared.stderr.next_seq())
         };
-        *self.input.lock().await = sink.map(Arc::new);
+        *self.input_slot().lock().await = sink.map(Arc::new);
 
         let Some(writer) = core.writer.as_ref() else {
             self.reset_after_unsent().await;
@@ -1514,6 +1562,7 @@ kill -INT -- -\"$g\"",
     /// 在服务端等待条件成立：不占模型轮次，也不阻塞同一连接上的其它终端。
     /// 超时是数据；终端在等待中关闭或消失则返回工具错误，不会挂死。
     async fn wait(&self, request: WaitRequest) -> Result<WaitResult, ToolError> {
+        self.require_unlocked("terminal_wait")?;
         // 单飞：第二个并发 wait 立即被拒，避免两个等待者抢同一条通知。
         if self
             .waiting
@@ -1563,7 +1612,7 @@ kill -INT -- -\"$g\"",
                                 timed_out: false,
                                 cursor: found.line,
                                 total_lines: shared.screen.total_lines(),
-                                state: shared.state.as_str(),
+                                state: shared.reported_state(),
                                 last_exit_code: shared.last_exit_code,
                                 elapsed_ms: started.elapsed().as_millis(),
                                 matches: vec![found],
@@ -1624,7 +1673,7 @@ kill -INT -- -\"$g\"",
             timed_out,
             cursor: total_lines,
             total_lines,
-            state: shared.state.as_str(),
+            state: shared.reported_state(),
             last_exit_code: shared.last_exit_code,
             elapsed_ms: started.elapsed().as_millis(),
             matches,
@@ -1637,7 +1686,8 @@ kill -INT -- -\"$g\"",
         let page = shared.screen.snapshot(since, lines, MAX_STREAM_BYTES);
         ScreenReading {
             terminal: self.id.clone(),
-            state: shared.state.as_str(),
+            state: shared.reported_state(),
+            locked_by_human: shared.locked_by_human,
             cursor: page.cursor,
             total_lines: page.total_lines,
             text: page.text,
@@ -1715,7 +1765,41 @@ impl TerminalFeed for ObserverFeed {
     }
 
     fn state(&self) -> String {
-        lock_shared(&self.shared).state.as_str().to_string()
+        lock_shared(&self.shared).reported_state().to_string()
+    }
+
+    /// 接管只是共享状态上的一个标志：模型的 exec / input / wait 在入口处检查它，
+    /// 观察页的状态帧则由版本号推进自动广播，不需要另建锁表。
+    fn takeover(&self) -> Result<(), String> {
+        let mut shared = lock_shared(&self.shared);
+        if !shared.alive {
+            return Err(format!(
+                "终端 {}（主机 {}）不可用：远端 shell 已退出，无法接管",
+                self.terminal, self.host
+            ));
+        }
+        if !shared.locked_by_human {
+            shared.locked_by_human = true;
+            shared.bump();
+        }
+        Ok(())
+    }
+
+    fn release(&self) -> Result<(), String> {
+        let mut shared = lock_shared(&self.shared);
+        if shared.locked_by_human {
+            shared.locked_by_human = false;
+            shared.bump();
+        }
+        Ok(())
+    }
+
+    fn locked_by_human(&self) -> bool {
+        lock_shared(&self.shared).locked_by_human
+    }
+
+    fn human_input<'a>(&'a self, data: &'a str) -> HumanInputFuture<'a> {
+        Box::pin(human_input(&self.host, &self.terminal, &self.shared, data))
     }
 
     fn snapshot(&self, max_lines: usize) -> FeedSnapshot {
@@ -1750,6 +1834,63 @@ impl TerminalFeed for ObserverFeed {
 
     fn changes(&self) -> watch::Receiver<u64> {
         lock_shared(&self.shared).revision.subscribe()
+    }
+}
+
+/// 人类键盘输入：只在终端被接管时接受，且只写当前 RUNNING 命令的 stdin。
+/// 与 `terminal_input` 共用同一条 FIFO 通道；没有 PTY，字节原样到达命令。
+async fn human_input(
+    host: &str,
+    terminal: &str,
+    shared: &Arc<StdMutex<Shared>>,
+    data: &str,
+) -> Result<usize, String> {
+    if data.is_empty() {
+        return Err("input 的 data 不能为空；要发送换行请显式传 \"\\n\"".to_string());
+    }
+    if data.len() > MAX_INPUT_BYTES {
+        return Err(format!(
+            "input 的 data 最长 {MAX_INPUT_BYTES} 字节，收到 {} 字节；输入不做截断",
+            data.len()
+        ));
+    }
+    let (locked, alive, state, sink) = {
+        let shared = lock_shared(shared);
+        (
+            shared.locked_by_human,
+            shared.alive,
+            shared.state,
+            shared.input.clone(),
+        )
+    };
+    if !locked {
+        return Err(format!(
+            "终端 {terminal} 未被人类接管；观察页默认只读，键盘输入不会转发"
+        ));
+    }
+    if !alive {
+        return Err(format!(
+            "终端 {terminal}（主机 {host}）不可用：远端 shell 已退出"
+        ));
+    }
+    if state != TerminalState::Running {
+        return Err(format!(
+            "终端 {terminal} 当前没有运行中的命令（state={}）；人类输入不排队，也不会留给下一条命令",
+            state.as_str()
+        ));
+    }
+    let Some(sink) = sink.lock().await.clone() else {
+        return Err(format!(
+            "终端 {terminal} 当前命令没有可写的输入通道（可能已 ctrl-d，或远端不支持 mkfifo）"
+        ));
+    };
+    match tokio::time::timeout(INPUT_WRITE_TIMEOUT, sink.write(data.as_bytes())).await {
+        Ok(Ok(())) => Ok(data.len()),
+        Ok(Err(error)) => Err(format!("向终端 {terminal} 的命令写入输入失败：{error}")),
+        Err(_) => Err(format!(
+            "终端 {terminal} 的命令在 {}ms 内没有取走输入；输入未排队，也不会留给下一条命令",
+            INPUT_WRITE_TIMEOUT.as_millis()
+        )),
     }
 }
 
@@ -2512,5 +2653,70 @@ mod tests {
         assert_eq!(delta.cursor, 4);
         assert_eq!(delta.lines, ["c", "d"], "补发完成后的 c 与新的 d");
         assert!(!delta.partial);
+    }
+
+    fn test_feed(shared: &Arc<StdMutex<Shared>>) -> ObserverFeed {
+        ObserverFeed {
+            host: "u@h:1".to_string(),
+            terminal: "main".to_string(),
+            label: None,
+            is_default: true,
+            shared: shared.clone(),
+        }
+    }
+
+    #[test]
+    fn takeover_reports_locked_state_and_release_restores_real_state() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        assert_eq!(feed.state(), "IDLE");
+        assert!(!feed.locked_by_human());
+
+        feed.takeover().expect("接管空闲终端");
+        assert!(feed.locked_by_human());
+        assert_eq!(feed.state(), LOCKED_BY_HUMAN_STATE);
+
+        // 接管期间底层命令结束（RUNNING → IDLE），对外状态仍是 LOCKED_BY_HUMAN。
+        {
+            let mut shared = lock_shared(&shared);
+            shared.state = TerminalState::Running;
+            shared.bump();
+        }
+        assert_eq!(feed.state(), LOCKED_BY_HUMAN_STATE);
+        {
+            let mut shared = lock_shared(&shared);
+            shared.state = TerminalState::Idle;
+            shared.bump();
+        }
+        assert_eq!(feed.state(), LOCKED_BY_HUMAN_STATE);
+
+        feed.release().expect("交还");
+        assert!(!feed.locked_by_human());
+        assert_eq!(feed.state(), "IDLE");
+    }
+
+    #[test]
+    fn human_input_requires_takeover_and_a_running_command() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("创建测试运行时");
+
+        let error = runtime
+            .block_on(feed.human_input("y\n"))
+            .expect_err("未接管时必须拒绝人类输入");
+        assert!(error.contains("未被人类接管"), "{error}");
+
+        feed.takeover().expect("接管空闲终端");
+        let error = runtime
+            .block_on(feed.human_input("y\n"))
+            .expect_err("IDLE 终端没有输入通道");
+        assert!(error.contains("没有运行中的命令"), "{error}");
+        assert!(error.contains("main"), "{error}");
+
+        lock_shared(&shared).alive = false;
+        let error = feed.takeover().expect_err("远端 shell 已退出时不能接管");
+        assert!(error.contains("不可用"), "{error}");
     }
 }

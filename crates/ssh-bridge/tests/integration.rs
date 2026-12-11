@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -4059,6 +4060,115 @@ fn web_observer_streams_terminal_output_from_target() {
     );
 }
 
+/// 观察页 WS 客户端：后台线程收帧进 channel，前台通过 outbox 发帧。
+/// 测试结束时置 stop 并等线程退出，避免留下悬挂任务。
+struct WsClient {
+    outbox: std::sync::mpsc::Sender<Value>,
+    events: Receiver<Value>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl WsClient {
+    /// 连接观察页并订阅全部终端；服务尚未就绪时在 10 秒内重试。
+    fn connect(port: u16) -> Self {
+        let (event_tx, events) = channel::<Value>();
+        let (outbox, outbox_rx) = channel::<Value>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let thread = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("创建 WebSocket 测试运行时");
+            runtime.block_on(async move {
+                use futures_util::{SinkExt, StreamExt};
+                use tokio_tungstenite::tungstenite::Message;
+
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match tokio_tungstenite::connect_async(&url).await {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if Instant::now() < deadline => {
+                            eprintln!("等待观察页就绪：{error}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        Err(error) => panic!("无法连接观察页 {url}：{error}"),
+                    }
+                };
+                let subscribe = json!({"type": "subscribe"}).to_string();
+                if socket.send(Message::Text(subscribe.into())).await.is_err() {
+                    return;
+                }
+                while !stop_thread.load(Ordering::Relaxed) {
+                    // 先把待发命令全部写出去，再收一波帧；两件事都不阻塞太久。
+                    while let Ok(value) = outbox_rx.try_recv() {
+                        if socket
+                            .send(Message::Text(value.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    match tokio::time::timeout(Duration::from_millis(50), socket.next()).await {
+                        Ok(Some(Ok(Message::Text(text)))) => {
+                            if let Ok(value) = serde_json::from_str::<Value>(&text)
+                                && event_tx.send(value).is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Ok(Some(Ok(_))) => {}
+                        Ok(Some(Err(_))) | Ok(None) => return,
+                        Err(_) => {}
+                    }
+                }
+            });
+        });
+        Self {
+            outbox,
+            events,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn send(&self, value: Value) {
+        self.outbox.send(value).expect("WS 客户端线程仍在运行");
+    }
+
+    /// 等指定终端的 `state` 事件等于 `wanted`；10 秒内没等到就失败。
+    fn wait_state(&self, terminal: &str, wanted: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match self.events.recv_timeout(Duration::from_millis(200)) {
+                Ok(event) => {
+                    if event.get("type").and_then(Value::as_str) == Some("state")
+                        && event.get("terminal").and_then(Value::as_str) == Some(terminal)
+                        && event.get("state").and_then(Value::as_str) == Some(wanted)
+                    {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        panic!("10 秒内没等到终端 {terminal} 的 state={wanted}");
+    }
+}
+
+impl Drop for WsClient {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// 端口被占用时进程必须以非零退出码失败，并在 stderr 指明地址与端口，不能静默降级。
 #[test]
 fn web_port_in_use_fails_startup_with_readable_stderr() {
@@ -4114,4 +4224,147 @@ fn web_port_in_use_fails_startup_with_readable_stderr() {
         "stderr 应指明监听地址与端口 {expected}：{stderr}"
     );
     drop(occupied);
+}
+
+/// 人类接管是按终端粒度的：接管 main 后模型对它的一切执行类调用都被拒，
+/// 另一个终端照常执行；接管期间人类键盘输入让 read 继续；交还后 main 立即恢复。
+#[test]
+fn human_takeover_blocks_one_terminal_and_releases_without_rebuild() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("探测空闲端口");
+    let port = probe.local_addr().expect("读取端口").port();
+    drop(probe);
+
+    let mut mcp = Mcp::start_with_web_port(&target.password, Some(port));
+    mcp.initialize();
+    let host = target.spec();
+
+    // 在 main 上留一条阻塞在 read 的命令；它就是人类接管后要续上的那条。
+    let blocked = mcp.exec(&host, "read -p 'confirm: ' x; echo got:$x", Some(500));
+    assert_not_error(&blocked);
+    assert_eq!(
+        structured(&blocked).get("timed_out"),
+        Some(&json!(true)),
+        "没有输入时 read 应阻塞到超时：{blocked}"
+    );
+
+    let worker = created_id(&mcp.manage(&host, "create", Some("worker"), None));
+    assert_ok(&mcp.exec_on(&host, Some(&worker), "echo worker-alive", None));
+
+    let ws = WsClient::connect(port);
+    ws.send(json!({"type": "takeover", "terminal": "main"}));
+    ws.wait_state("main", "LOCKED_BY_HUMAN");
+
+    // 模型侧的三个执行类工具全部被拒，错误码带 terminal 与原因，且不执行。
+    let denied = mcp.exec(&host, "echo must-not-run", None);
+    assert!(is_error(&denied), "接管后 exec 应被拒绝：{denied}");
+    let payload = structured(&denied);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("locked_by_human"),
+        "错误码应为 locked_by_human：{payload}"
+    );
+    assert_eq!(
+        payload.get("terminal").and_then(Value::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("LOCKED_BY_HUMAN")
+    );
+    assert_eq!(payload.get("executed"), Some(&json!(false)));
+    assert!(
+        payload
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .contains("接管"),
+        "错误应说明是人类接管：{payload}"
+    );
+
+    let denied_input = mcp.input(&host, None, json!({"data": "nope\n"}));
+    assert_eq!(
+        structured(&denied_input)
+            .get("code")
+            .and_then(Value::as_str),
+        Some("locked_by_human"),
+        "接管后 terminal_input 应被拒：{denied_input}"
+    );
+
+    let denied_wait = mcp.wait(&host, None, "exit", None, None, Some(1000));
+    assert!(
+        is_error(&denied_wait),
+        "接管后 terminal_wait 应被拒：{denied_wait}"
+    );
+    assert_eq!(
+        structured(&denied_wait).get("code").and_then(Value::as_str),
+        Some("locked_by_human"),
+        "wait 也应返回 locked_by_human：{denied_wait}"
+    );
+
+    // 只读路径不受影响：读屏与终端列表都能看到接管状态。
+    let screen = mcp.screen(&host, None, None, Some(50));
+    assert_ok(&screen);
+    assert_eq!(
+        structured(&screen).get("state").and_then(Value::as_str),
+        Some("LOCKED_BY_HUMAN"),
+        "读屏应照常可用并报告接管状态：{screen}"
+    );
+    assert_eq!(
+        structured(&screen).get("locked_by_human"),
+        Some(&json!(true))
+    );
+    let listing = mcp.manage(&host, "list", None, None);
+    assert_ok(&listing);
+    let main_entry = structured(&listing)
+        .get("terminals")
+        .and_then(Value::as_array)
+        .expect("list 应返回 terminals 数组")
+        .iter()
+        .find(|entry| entry.get("terminal").and_then(Value::as_str) == Some("main"))
+        .expect("列表里应有 main")
+        .clone();
+    assert_eq!(main_entry.get("locked_by_human"), Some(&json!(true)));
+    assert_eq!(
+        main_entry.get("state").and_then(Value::as_str),
+        Some("LOCKED_BY_HUMAN")
+    );
+
+    // 粒度：另一个终端的模型调用全程不受影响。
+    let other = mcp.exec_on(&host, Some(&worker), "echo worker-ok", None);
+    assert_ok(&other);
+    assert_eq!(stdout_of(&other), "worker-ok\n");
+
+    // 人类键盘输入写进当前命令的 stdin：read 读到 y，命令结束并打印 got:y。
+    ws.send(json!({"type": "input", "terminal": "main", "data": "y\n"}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = String::new();
+    while Instant::now() < deadline {
+        let reading = mcp.screen(&host, None, None, Some(50));
+        assert_ok(&reading);
+        seen = screen_text(&reading).to_string();
+        if seen.contains("got:y") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        seen.contains("got:y"),
+        "接管期间的人类输入应让 read 继续：{seen}"
+    );
+
+    // 交还：状态回 IDLE，模型下一条指令立即执行，无需重连或重建终端。
+    ws.send(json!({"type": "release", "terminal": "main"}));
+    ws.wait_state("main", "IDLE");
+    let resumed = mcp.exec(&host, "echo after-release", None);
+    assert_ok(&resumed);
+    assert_eq!(stdout_of(&resumed), "after-release\n");
+    let after = mcp.screen(&host, None, None, Some(50));
+    assert_eq!(
+        structured(&after).get("state").and_then(Value::as_str),
+        Some("IDLE"),
+        "交还后应回到 IDLE：{after}"
+    );
 }

@@ -9,7 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use ssh_bridge::web::{
-    FeedDelta, FeedInfo, FeedSnapshot, Observer, TerminalFeed, WebConfig, WebServer, start,
+    FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, TerminalFeed, WebConfig,
+    WebServer, start,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -36,6 +37,8 @@ struct FakeFeed {
     info: FeedInfo,
     inner: Mutex<FakeInner>,
     revision: watch::Sender<u64>,
+    /// 人类键盘输入的去向；用来验证 input 帧确实到达终端数据源。
+    inputs: Mutex<Vec<String>>,
 }
 
 impl FakeFeed {
@@ -53,7 +56,12 @@ impl FakeFeed {
                 ..FakeInner::default()
             }),
             revision,
+            inputs: Mutex::new(Vec::new()),
         }
+    }
+
+    fn inputs(&self) -> Vec<String> {
+        lock(&self.inputs).clone()
     }
 
     fn bump(&self) {
@@ -127,6 +135,25 @@ impl TerminalFeed for FakeFeed {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.revision.subscribe()
+    }
+
+    fn takeover(&self) -> Result<(), String> {
+        self.set_state("LOCKED_BY_HUMAN");
+        Ok(())
+    }
+
+    fn release(&self) -> Result<(), String> {
+        self.set_state("IDLE");
+        Ok(())
+    }
+
+    fn locked_by_human(&self) -> bool {
+        lock(&self.inner).state == "LOCKED_BY_HUMAN"
+    }
+
+    fn human_input<'a>(&'a self, data: &'a str) -> HumanInputFuture<'a> {
+        lock(&self.inputs).push(data.to_string());
+        Box::pin(async move { Ok(data.len()) })
     }
 }
 
@@ -446,5 +473,103 @@ async fn subscribe_all_receives_new_terminal_snapshot() {
     assert_eq!(snapshot["lines"], json!(["hello"]));
 
     drop(client);
+    server.shutdown().await;
+}
+
+/// 接管 / 交还：状态广播给所有订阅者；只读默认态拒绝 input，接管后 input 到达终端；
+/// 未知终端与非法的 input 帧回 error 而不是断开连接。
+#[tokio::test]
+async fn takeover_and_release_are_broadcast_and_route_human_input() {
+    let observer = Observer::new();
+    let feed = std::sync::Arc::new(FakeFeed::new("u@h:1", "main"));
+    observer.register(feed.clone());
+    let server = start_server(&observer).await;
+
+    let mut a = connect(&server).await;
+    let mut b = connect(&server).await;
+    next_event(&mut a, "terminals").await;
+    next_event(&mut b, "terminals").await;
+    subscribe(&mut a, Some("main")).await;
+    subscribe(&mut b, Some("main")).await;
+    next_event(&mut a, "snapshot").await;
+    next_event(&mut b, "snapshot").await;
+    assert_eq!(next_event(&mut a, "state").await.1["state"], json!("IDLE"));
+    assert_eq!(next_event(&mut b, "state").await.1["state"], json!("IDLE"));
+
+    // 只读默认态：input 被拒，数据源不会收到任何字节。
+    send(
+        &mut a,
+        json!({"type": "input", "terminal": "main", "host": "u@h:1", "data": "y\n"}),
+    )
+    .await;
+    let (_text, error) = next_event(&mut a, "error").await;
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("未被人类接管"),
+        "未接管时的 input 应被拒绝：{error}"
+    );
+    assert!(feed.inputs().is_empty(), "只读态不得转发任何输入");
+
+    // 接管：两个订阅者都收到 LOCKED_BY_HUMAN。
+    send(
+        &mut a,
+        json!({"type": "takeover", "terminal": "main", "host": "u@h:1"}),
+    )
+    .await;
+    assert_eq!(
+        next_event(&mut a, "state").await.1["state"],
+        json!("LOCKED_BY_HUMAN")
+    );
+    assert_eq!(
+        next_event(&mut b, "state").await.1["state"],
+        json!("LOCKED_BY_HUMAN")
+    );
+
+    // 接管后的人类输入到达终端数据源。
+    send(
+        &mut a,
+        json!({"type": "input", "terminal": "main", "host": "u@h:1", "data": "y\n"}),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while feed.inputs().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        feed.inputs(),
+        vec!["y\n".to_string()],
+        "input 应原样到达终端"
+    );
+
+    // 交还：两个订阅者状态回到 IDLE。
+    send(
+        &mut a,
+        json!({"type": "release", "terminal": "main", "host": "u@h:1"}),
+    )
+    .await;
+    assert_eq!(next_event(&mut a, "state").await.1["state"], json!("IDLE"));
+    assert_eq!(next_event(&mut b, "state").await.1["state"], json!("IDLE"));
+
+    // 未知终端上的接管回 error，连接继续可用。
+    send(
+        &mut a,
+        json!({"type": "takeover", "terminal": "missing", "host": "u@h:1"}),
+    )
+    .await;
+    let (_text, error) = next_event(&mut a, "error").await;
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("没有终端"),
+        "未知终端应回 error：{error}"
+    );
+    send(&mut a, json!({"type": "subscribe"})).await;
+    next_event(&mut a, "terminals").await;
+
+    drop(a);
+    drop(b);
     server.shutdown().await;
 }

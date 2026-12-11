@@ -42,6 +42,15 @@ pub enum ToolError {
         strict_unknown: bool,
     },
 
+    /// 人类在观察页接管了该终端：模型侧的指令一律不执行，等交还后再试。
+    #[error("终端 {terminal}（主机 {host}）正被人类接管（LOCKED_BY_HUMAN）：{reason}")]
+    LockedByHuman {
+        host: String,
+        terminal: String,
+        /// 为什么拒绝、等谁交还。
+        reason: String,
+    },
+
     #[error("未知终端 {terminal:?}（主机 {host}）")]
     UnknownTerminal {
         host: String,
@@ -75,6 +84,7 @@ impl ToolError {
             Self::ConnectFailed { .. } => "connect_failed",
             Self::AuthFailed { .. } => "auth_failed",
             Self::HostKeyMismatch { .. } => "host_key_mismatch",
+            Self::LockedByHuman { .. } => "locked_by_human",
             Self::UnknownTerminal { .. } => "unknown_terminal",
             Self::PolicyDenied { .. } => "policy_denied",
             Self::Internal(_) => "internal",
@@ -139,6 +149,18 @@ impl ToolError {
                         )),
                     );
                 }
+            }
+            Self::LockedByHuman {
+                host,
+                terminal,
+                reason,
+            } => {
+                object.insert("host".to_string(), json!(host));
+                object.insert("terminal".to_string(), json!(terminal));
+                object.insert("reason".to_string(), json!(reason));
+                object.insert("state".to_string(), json!("LOCKED_BY_HUMAN"));
+                // 明确告诉调用方：这条指令没有发往远端，也没有排队。
+                object.insert("executed".to_string(), json!(false));
             }
             Self::UnknownTerminal {
                 host,

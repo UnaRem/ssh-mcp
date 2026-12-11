@@ -200,7 +200,7 @@ struct AuditCall {
 impl SshBridge {
     #[tool(
         name = "terminal_exec",
-        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。命令在发往远端前会按 shell 结构（; && || |、子 shell、命令替换）拆成原子命令做策略校验：命中内置红线或配置的黑/白名单时返回 policy_denied（带 rule 与命中的原子命令），请求不建连、不建终端、不执行；白名单模式还会校验路径沙箱，黑名单模式不做路径沙箱检查并在结果里写明。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。该主机连接被对端关闭（sshd 重启、网络中断、keepalive 超限）时，桥会在同一次调用内按 100/300/900ms 退避重连（最多 4 次尝试、5 秒总预算），并丢弃该主机旧终端：命令尚未发出时在重建的默认终端上重放一次，已经发出则返回 connect_failed 而不重放。重连成功后的本次返回带 environment_reset=true 与 warning（工作目录、导出变量、后台进程已丢失），只出现一次；重连失败返回 connect_failed 并说明已尝试重连。Keywords: ssh, exec, terminal, host, cwd, timeout, policy, reconnect, environment_reset"
+        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。命令在发往远端前会按 shell 结构（; && || |、子 shell、命令替换）拆成原子命令做策略校验：命中内置红线或配置的黑/白名单时返回 policy_denied（带 rule 与命中的原子命令），请求不建连、不建终端、不执行；白名单模式还会校验路径沙箱，黑名单模式不做路径沙箱检查并在结果里写明。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。该主机连接被对端关闭（sshd 重启、网络中断、keepalive 超限）时，桥会在同一次调用内按 100/300/900ms 退避重连（最多 4 次尝试、5 秒总预算），并丢弃该主机旧终端：命令尚未发出时在重建的默认终端上重放一次，已经发出则返回 connect_failed 而不重放。重连成功后的本次返回带 environment_reset=true 与 warning（工作目录、导出变量、后台进程已丢失），只出现一次；重连失败返回 connect_failed 并说明已尝试重连。Keywords: ssh, exec, terminal, host, cwd, timeout, policy, reconnect, environment_reset。人类在观察页接管该终端期间（状态 LOCKED_BY_HUMAN），exec 返回 locked_by_human 且不执行；交还后下一条指令立即恢复，其他终端不受影响。"
     )]
     async fn terminal_exec(
         &self,
@@ -242,7 +242,7 @@ impl SshBridge {
 
     #[tool(
         name = "terminal_screen",
-        description = "读取终端可见屏幕（不是原始字节日志）：\\r 覆写、CSI/OSC 控制序列与颜色已剥离，stdout 与 stderr 按到达顺序合并。省略 since_cursor 时返回末尾 lines 行（默认 100，上限 1000），cursor 为最后返回行的序号；给 since_cursor 只返回序号更大的新增行，此时 lines 被忽略。cursor 跨调用单调递增、不重置；total_lines 是屏幕累计行数，环形缓冲溢出也不回退。已知限制：全屏 TUI 的行级光标移动未完整模拟。Keywords: ssh, terminal, screen, cursor, tail, incremental"
+        description = "读取终端可见屏幕（不是原始字节日志）：\\r 覆写、CSI/OSC 控制序列与颜色已剥离，stdout 与 stderr 按到达顺序合并。省略 since_cursor 时返回末尾 lines 行（默认 100，上限 1000），cursor 为最后返回行的序号；给 since_cursor 只返回序号更大的新增行，此时 lines 被忽略。cursor 跨调用单调递增、不重置；total_lines 是屏幕累计行数，环形缓冲溢出也不回退。已知限制：全屏 TUI 的行级光标移动未完整模拟。Keywords: ssh, terminal, screen, cursor, tail, incremental。state 也可能是 LOCKED_BY_HUMAN，另有 locked_by_human 布尔字段；人类接管期间读屏照常可用。"
     )]
     async fn terminal_screen(
         &self,
@@ -287,7 +287,7 @@ impl SshBridge {
 
     #[tool(
         name = "terminal_wait",
-        description = "在服务端等待一个条件成立，命中即返回，等待期间不占模型轮次。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main（首次用到时惰性创建）。kind=pattern：arg 是 Rust regex，只在调用之后新增的屏幕可见行里匹配，命中返回该行的行号与文本，cursor 为命中行号；kind=exit：等当前 RUNNING 命令结束、终端回到 IDLE（本就 IDLE 时立即返回），返回 last_exit_code；kind=idle：等终端 IDLE 且连续 quiet_ms（默认 500，上限 5000）无新输出，返回当前 cursor。timeout_ms 默认 30000、上限 120000，超出只截断并通过 timeout_ms / timeout_ms_requested / timeout_capped 回报。超时是数据：timed_out=true 并返回截至当时的 cursor 与已产生的匹配情况，不是工具错误。等待不阻塞同一连接上的其他终端；同一终端同一时刻只允许一个 wait，第二个返回 bad_input。终端在等待中被关闭返回结构化错误。已知限制：Rust regex 无回溯、时间线性，但按行匹配大输出的成本随行数和行长增长；pattern 只能匹配仍留在屏幕环形缓冲（1 万行）内的新增行。Keywords: ssh, terminal, wait, pattern, exit, idle, timeout, poll"
+        description = "在服务端等待一个条件成立，命中即返回，等待期间不占模型轮次。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main（首次用到时惰性创建）。kind=pattern：arg 是 Rust regex，只在调用之后新增的屏幕可见行里匹配，命中返回该行的行号与文本，cursor 为命中行号；kind=exit：等当前 RUNNING 命令结束、终端回到 IDLE（本就 IDLE 时立即返回），返回 last_exit_code；kind=idle：等终端 IDLE 且连续 quiet_ms（默认 500，上限 5000）无新输出，返回当前 cursor。timeout_ms 默认 30000、上限 120000，超出只截断并通过 timeout_ms / timeout_ms_requested / timeout_capped 回报。超时是数据：timed_out=true 并返回截至当时的 cursor 与已产生的匹配情况，不是工具错误。等待不阻塞同一连接上的其他终端；同一终端同一时刻只允许一个 wait，第二个返回 bad_input。终端在等待中被关闭返回结构化错误。已知限制：Rust regex 无回溯、时间线性，但按行匹配大输出的成本随行数和行长增长；pattern 只能匹配仍留在屏幕环形缓冲（1 万行）内的新增行。Keywords: ssh, terminal, wait, pattern, exit, idle, timeout, poll。终端被人类接管期间返回 locked_by_human，不进入等待。"
     )]
     async fn terminal_wait(
         &self,
@@ -308,7 +308,7 @@ impl SshBridge {
 
     #[tool(
         name = "terminal_input",
-        description = "向终端上正在运行的命令发送输入，用来从交互式阻塞里脱身。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main。参数二选一：data 原样写入该命令的 stdin（不追加换行，可写 \"y\\n\" 这类确认），上限 65536 字节；keys 是控制键数组（ctrl-c：向命令所在进程组发 SIGINT，命令中断、终端回到 IDLE，退出码通常是 130；ctrl-d：关闭 stdin 让命令读到 EOF），按数组顺序执行，最多 8 个。输入只写给当前 RUNNING 的命令：终端 IDLE 或没有输入通道时返回 bad_input，绝不排队、也不会变成下一条命令。准备工作把该 host 的 sudo 口令经 stdin 送进命令（不进入屏幕、结果或审计）。Keywords: ssh, terminal, input, stdin, ctrl-c, interrupt, sudo"
+        description = "向终端上正在运行的命令发送输入，用来从交互式阻塞里脱身。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main。参数二选一：data 原样写入该命令的 stdin（不追加换行，可写 \"y\\n\" 这类确认），上限 65536 字节；keys 是控制键数组（ctrl-c：向命令所在进程组发 SIGINT，命令中断、终端回到 IDLE，退出码通常是 130；ctrl-d：关闭 stdin 让命令读到 EOF），按数组顺序执行，最多 8 个。输入只写给当前 RUNNING 的命令：终端 IDLE 或没有输入通道时返回 bad_input，绝不排队、也不会变成下一条命令。准备工作把该 host 的 sudo 口令经 stdin 送进命令（不进入屏幕、结果或审计）。Keywords: ssh, terminal, input, stdin, ctrl-c, interrupt, sudo。终端被人类接管期间返回 locked_by_human：人类键盘输入走观察页 WS，不经过此工具。"
     )]
     async fn terminal_input(
         &self,
@@ -570,6 +570,7 @@ impl SshBridge {
             "ok": true,
             "terminal": reading.terminal,
             "state": reading.state,
+            "locked_by_human": reading.locked_by_human,
             "cursor": reading.cursor,
             "total_lines": reading.total_lines,
             "text": reading.text,
