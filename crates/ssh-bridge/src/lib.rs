@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod config;
+pub mod credentials;
 pub mod error;
 pub mod known_hosts;
 pub mod policy;

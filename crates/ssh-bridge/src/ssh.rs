@@ -16,6 +16,7 @@ use russh::{Channel, Disconnect};
 use tokio::sync::Mutex;
 
 use crate::config::Target;
+use crate::credentials::{CredentialsFile, SudoCredentials};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, Verdict, host_label, verify_or_record};
 
@@ -111,15 +112,39 @@ pub struct SshPool {
     connections: Arc<Mutex<HashMap<String, Arc<Handle<BridgeClient>>>>>,
     known_hosts_path: PathBuf,
     host_key_policy: HostKeyPolicy,
+    /// 本地凭据在启动时读取一次；读取失败保存错误，等真正需要口令时再报
+    /// `bad_input`（公钥认证可用的连接不受影响）。
+    credentials: Arc<Result<CredentialsFile, String>>,
 }
 
 impl SshPool {
     pub fn new(host_key_policy: HostKeyPolicy, known_hosts_path: PathBuf) -> Self {
+        let credentials_path = crate::credentials::default_path();
+        let credentials = match CredentialsFile::load(&credentials_path) {
+            Ok(file) => Ok(file),
+            Err(message) => {
+                eprintln!("{message}；需要密码认证时将返回 bad_input");
+                Err(message)
+            }
+        };
         Self {
             connections: Arc::new(Mutex::new(HashMap::new())),
             known_hosts_path,
             host_key_policy,
+            credentials: Arc::new(credentials),
         }
+    }
+
+    /// 按 host 查询提权配置（票 16 使用）。本票只暴露读取，不做口令注入。
+    pub fn sudo_credentials(&self, target: &Target) -> Result<SudoCredentials, ToolError> {
+        let credentials = self
+            .credentials
+            .as_ref()
+            .as_ref()
+            .map_err(|message| ToolError::BadInput(format!("{message}；无法读取提权凭据")))?;
+        let candidates = target.credential_candidates();
+        let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        Ok(credentials.sudo(&candidates))
     }
 
     /// 在目标主机上打开一条新的 session 通道，并报告连接是新建还是复用。
@@ -233,28 +258,27 @@ impl SshPool {
         handle: &mut Handle<BridgeClient>,
         target: &Target,
     ) -> Result<(), ToolError> {
-        let mut attempts: Vec<String> = Vec::new();
+        let mut attempted_methods: Vec<String> = Vec::new();
 
         for identity in &target.identity_files {
             if !identity.is_file() {
                 continue;
             }
+            let method = format!("publickey({})", identity.display());
             let key = match load_secret_key(identity, None) {
                 Ok(key) => key,
                 Err(error) => {
-                    attempts.push(format!("私钥 {} 无法载入：{error}", identity.display()));
+                    attempted_methods.push(format!("{method}: 私钥无法载入：{error}"));
                     continue;
                 }
             };
-            let hash = handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|error| ToolError::AuthFailed {
-                    user: target.user.clone(),
-                    host: target.key(),
-                    message: error.to_string(),
-                })?
-                .flatten();
+            let hash = match handle.best_supported_rsa_hash().await {
+                Ok(hash) => hash.flatten(),
+                Err(error) => {
+                    attempted_methods.push(format!("{method}: 协商 RSA 算法失败：{error}"));
+                    continue;
+                }
+            };
             match handle
                 .authenticate_publickey(
                     target.user.clone(),
@@ -263,34 +287,48 @@ impl SshPool {
                 .await
             {
                 Ok(result) if result.success() => return Ok(()),
-                Ok(_) => attempts.push(format!("公钥认证被拒绝：{}", identity.display())),
-                Err(error) => {
-                    attempts.push(format!("公钥认证出错（{}）：{error}", identity.display()))
+                Ok(_) => attempted_methods.push(format!("{method}: 被拒绝")),
+                Err(error) => attempted_methods.push(format!("{method}: 出错：{error}")),
+            }
+        }
+
+        // 本地凭据在启动时读好；只有真要走密码认证时才把解析错误暴露给调用方。
+        let credentials = self
+            .credentials
+            .as_ref()
+            .as_ref()
+            .map_err(|message| ToolError::BadInput(format!("{message}；无法进行密码认证")))?;
+        let candidates = target.credential_candidates();
+        let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        // 唯一的明文出口：借给协议层，不写日志、不进结果。
+        let resolved = credentials.resolve(&candidates);
+        match resolved.password.as_ref().filter(|password| !password.is_empty()) {
+            Some(password) => {
+                match handle
+                    .authenticate_password(target.user.clone(), password.expose().to_string())
+                    .await
+                {
+                    Ok(result) if result.success() => return Ok(()),
+                    Ok(_) => attempted_methods.push("password: 被拒绝".to_string()),
+                    Err(error) => attempted_methods.push(format!("password: 出错：{error}")),
                 }
             }
+            None => attempted_methods.push(
+                "password: 没有可用的口令（SSH_BRIDGE_PASSWORD_<HOST>、SSH_BRIDGE_PASSWORD 与本地凭据文件均未配置）"
+                    .to_string(),
+            ),
         }
 
-        if let Ok(password) = std::env::var("SSH_BRIDGE_PASSWORD") {
-            match handle
-                .authenticate_password(target.user.clone(), password)
-                .await
-            {
-                Ok(result) if result.success() => return Ok(()),
-                Ok(_) => attempts.push("密码认证被拒绝".to_string()),
-                Err(error) => attempts.push(format!("密码认证出错：{error}")),
-            }
+        let message = if attempted_methods.is_empty() {
+            "没有可用的认证方式".to_string()
         } else {
-            attempts.push("未设置 SSH_BRIDGE_PASSWORD".to_string());
-        }
-
+            attempted_methods.join("；")
+        };
         Err(ToolError::AuthFailed {
             user: target.user.clone(),
             host: target.key(),
-            message: if attempts.is_empty() {
-                "没有可用的认证方式".to_string()
-            } else {
-                attempts.join("；")
-            },
+            attempted_methods,
+            message,
         })
     }
 }

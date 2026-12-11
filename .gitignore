@@ -5,6 +5,9 @@ node_modules/
 
 # 含密码/密钥的本地配置：永不入库（验收要求 git log 不含明文密码）
 config.local.json
+# 本地凭据文件（登录口令 / 提权口令）：任何路径下都不入库
+config.local.toml
+.ssh_bridge/
 .env
 .env.*
 !.env.example

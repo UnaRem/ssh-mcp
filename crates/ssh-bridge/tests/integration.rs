@@ -112,11 +112,21 @@ impl Mcp {
         };
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_ssh-bridge"));
+        // 隔离开发机的按主机口令与本地凭据文件，避免测试被宿主环境污染。
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("SSH_BRIDGE_PASSWORD_") {
+                command.env_remove(key);
+            }
+        }
         command
             .env("SSH_BRIDGE_PASSWORD", password)
             .env("SSH_BRIDGE_KNOWN_HOSTS", &known_hosts)
             .env("SSH_BRIDGE_SSH_CONFIG", &ssh_config)
             .env("SSH_BRIDGE_CONFIG", &policy_config_path)
+            .env(
+                "SSH_BRIDGE_LOCAL_CONFIG",
+                work_dir.join("credentials_missing.toml"),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -670,6 +680,51 @@ fn unknown_parameter_is_rejected_and_unknown_host_lists_aliases() {
         rejected.get("isError").and_then(Value::as_bool),
         Some(true),
         "terminal_wait 的未知参数必须被拒绝：{rejected}"
+    );
+}
+
+/// 认证失败路径：返回体、错误文本与 attempted_methods 都不得出现口令原串。
+#[test]
+fn auth_failure_never_echoes_the_password() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let wrong = format!(
+        "wrong-password-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut mcp = Mcp::start(&wrong);
+    mcp.initialize();
+
+    let result = mcp.exec(&target.spec(), "true", None);
+    assert_eq!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "错误口令应返回工具错误：{result}"
+    );
+    let payload = structured(&result);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("auth_failed"),
+        "错误口令应返回 auth_failed：{payload}"
+    );
+    assert_eq!(
+        payload.get("user").and_then(Value::as_str),
+        Some(target.user.as_str()),
+        "错误体应带用户：{payload}"
+    );
+    let methods = payload
+        .get("attempted_methods")
+        .and_then(Value::as_array)
+        .expect("错误体应带 attempted_methods");
+    assert!(!methods.is_empty(), "attempted_methods 不应为空：{payload}");
+
+    let rendered = serde_json::to_string(&result).expect("结果应可序列化");
+    assert!(!rendered.contains(&wrong), "返回体不得出现口令：{rendered}");
+    assert!(
+        !payload.to_string().contains(&wrong),
+        "错误文本不得出现口令：{payload}"
     );
 }
 

@@ -21,12 +21,33 @@ pub struct Target {
     pub port: u16,
     /// 尝试使用的私钥文件，按配置顺序。
     pub identity_files: Vec<PathBuf>,
+    /// 调用方传入的目标写法（别名或 `user@host:port`），用于按主机查凭据。
+    pub alias: String,
 }
 
 impl Target {
     /// 连接池的键：认证身份与网络端点都不同才算不同连接。
     pub fn key(&self) -> String {
         format!("{}@{}:{}", self.user, self.host, self.port)
+    }
+
+    /// 按主机凭据的候选键，优先级从高到低（别名 → 连接键 → 主机 → 用户@主机）。
+    ///
+    /// 归一化与匹配由 `credentials` 模块负责；这里只保证候选覆盖常见的写法，
+    /// 让 `SSH_BRIDGE_PASSWORD_<HOST>` 与本地凭据文件都能按别名命中。
+    pub fn credential_candidates(&self) -> Vec<String> {
+        let mut candidates: Vec<String> = Vec::new();
+        for candidate in [
+            self.alias.clone(),
+            self.key(),
+            self.host.clone(),
+            format!("{}@{}", self.user, self.host),
+        ] {
+            if !candidate.is_empty() && !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+        candidates
     }
 }
 
@@ -226,6 +247,7 @@ impl SshConfig {
             host,
             port,
             identity_files,
+            alias: spec.to_string(),
         })
     }
 }

@@ -26,6 +26,9 @@ pub enum ToolError {
     AuthFailed {
         user: String,
         host: String,
+        /// 已尝试的认证方式与结果；这里只放方法与原因，绝不放口令。
+        attempted_methods: Vec<String>,
+        /// 由 `attempted_methods` 拼出的人读摘要，同样不含口令。
         message: String,
     },
 
@@ -100,11 +103,13 @@ impl ToolError {
             Self::AuthFailed {
                 user,
                 host,
+                attempted_methods,
                 message,
             } => {
                 object.insert("user".to_string(), json!(user));
                 object.insert("host".to_string(), json!(host));
-                object.insert("detail".to_string(), json!(message));
+                object.insert("attempted_methods".to_string(), json!(attempted_methods));
+                object.insert("message".to_string(), json!(message));
             }
             Self::HostKeyMismatch {
                 host,
