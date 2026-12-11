@@ -1,0 +1,450 @@
+//! Web 观察页的协议集成测试：不依赖 SSH 靶机。
+//!
+//! 用内存里的假终端注册到 [`Observer`]，在随机端口起真服务，再用
+//! tokio-tungstenite 充当浏览器验证：多客户端一致、终端隔离、晚加入快照衔接、
+//! `enabled=false` 不监听、端口占用启动失败。
+
+use std::sync::{Mutex, MutexGuard};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use ssh_bridge::web::{
+    FeedDelta, FeedInfo, FeedSnapshot, Observer, TerminalFeed, WebConfig, WebServer, start,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+type Client = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[derive(Default)]
+struct FakeInner {
+    lines: Vec<String>,
+    partial: Option<String>,
+    state: String,
+}
+
+/// 内存终端：按提交行号提供 snapshot / delta，与真实实现的 cursor 语义一致。
+struct FakeFeed {
+    info: FeedInfo,
+    inner: Mutex<FakeInner>,
+    revision: watch::Sender<u64>,
+}
+
+impl FakeFeed {
+    fn new(host: &str, terminal: &str) -> Self {
+        let (revision, _receiver) = watch::channel(0u64);
+        Self {
+            info: FeedInfo {
+                host: host.to_string(),
+                terminal: terminal.to_string(),
+                label: None,
+                is_default: terminal == "main",
+            },
+            inner: Mutex::new(FakeInner {
+                state: "IDLE".to_string(),
+                ..FakeInner::default()
+            }),
+            revision,
+        }
+    }
+
+    fn bump(&self) {
+        let next = *self.revision.borrow() + 1;
+        let _ = self.revision.send(next);
+    }
+
+    fn push_line(&self, text: &str) {
+        lock(&self.inner).lines.push(text.to_string());
+        self.bump();
+    }
+
+    fn set_partial(&self, text: &str) {
+        lock(&self.inner).partial = Some(text.to_string());
+        self.bump();
+    }
+
+    fn clear_partial(&self) {
+        lock(&self.inner).partial = None;
+        self.bump();
+    }
+
+    fn set_state(&self, state: &str) {
+        lock(&self.inner).state = state.to_string();
+        self.bump();
+    }
+}
+
+impl TerminalFeed for FakeFeed {
+    fn info(&self) -> FeedInfo {
+        self.info.clone()
+    }
+
+    fn state(&self) -> String {
+        lock(&self.inner).state.clone()
+    }
+
+    fn snapshot(&self, max_lines: usize) -> FeedSnapshot {
+        let inner = lock(&self.inner);
+        let committed = inner.lines.len();
+        let start = committed.saturating_sub(max_lines);
+        let mut lines: Vec<String> = inner.lines[start..].to_vec();
+        let partial = inner.partial.is_some();
+        if let Some(text) = &inner.partial {
+            lines.push(text.clone());
+        }
+        FeedSnapshot {
+            cursor: committed as u64,
+            total_lines: (committed + usize::from(partial)) as u64,
+            lines,
+            partial,
+        }
+    }
+
+    fn delta_since(&self, cursor: u64) -> FeedDelta {
+        let inner = lock(&self.inner);
+        let committed = inner.lines.len();
+        let start = (cursor as usize).min(committed);
+        let mut lines: Vec<String> = inner.lines[start..].to_vec();
+        let partial = inner.partial.is_some();
+        if let Some(text) = &inner.partial {
+            lines.push(text.clone());
+        }
+        FeedDelta {
+            cursor: committed as u64,
+            total_lines: (committed + usize::from(partial)) as u64,
+            lines,
+            partial,
+        }
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+}
+
+fn config() -> WebConfig {
+    WebConfig {
+        enabled: true,
+        bind: "127.0.0.1".to_string(),
+        port: 0,
+    }
+}
+
+async fn start_server(observer: &Observer) -> WebServer {
+    start(&config(), observer.clone())
+        .await
+        .expect("测试服务应能绑定随机端口")
+        .expect("enabled=true 时应返回服务句柄")
+}
+
+async fn connect(server: &WebServer) -> Client {
+    let url = format!("ws://{}/ws", server.addr());
+    let (client, _response) = connect_async(url).await.expect("WebSocket 连接应成功");
+    client
+}
+
+async fn send(client: &mut Client, value: Value) {
+    client
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .expect("发送订阅命令");
+}
+
+/// 读到指定类型的事件；返回原始文本帧与解析后的 JSON。
+async fn next_event(client: &mut Client, wanted: &str) -> (String, Value) {
+    for _ in 0..32 {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(3), client.next())
+            .await
+            .unwrap_or_else(|_| panic!("等待 {wanted} 事件超时"))
+            .expect("连接不应提前结束")
+            .expect("读取 WebSocket 帧");
+        let text = match message {
+            Message::Text(text) => text.to_string(),
+            Message::Close(_) => panic!("等待 {wanted} 时连接被关闭"),
+            _ => continue,
+        };
+        let value: Value = serde_json::from_str(&text).expect("服务端帧必须是 JSON");
+        if value.get("type").and_then(Value::as_str) == Some(wanted) {
+            return (text, value);
+        }
+    }
+    panic!("连续 32 帧内没有等到 {wanted} 事件");
+}
+
+async fn subscribe(client: &mut Client, terminal: Option<&str>) {
+    let mut command = json!({"type": "subscribe"});
+    if let Some(terminal) = terminal {
+        command["terminal"] = json!(terminal);
+        command["host"] = json!("u@h:1");
+    }
+    send(client, command).await;
+}
+
+#[tokio::test]
+async fn two_clients_see_identical_snapshot_and_increments() {
+    let observer = Observer::new();
+    let feed = std::sync::Arc::new(FakeFeed::new("u@h:1", "main"));
+    feed.push_line("one");
+    feed.push_line("two");
+    observer.register(feed.clone());
+    let server = start_server(&observer).await;
+
+    let mut a = connect(&server).await;
+    let mut b = connect(&server).await;
+    next_event(&mut a, "terminals").await;
+    next_event(&mut b, "terminals").await;
+    subscribe(&mut a, Some("main")).await;
+    subscribe(&mut b, Some("main")).await;
+
+    let (snapshot_a_text, snapshot_a) = next_event(&mut a, "snapshot").await;
+    let (snapshot_b_text, snapshot_b) = next_event(&mut b, "snapshot").await;
+    assert_eq!(
+        snapshot_a_text, snapshot_b_text,
+        "两个客户端的 snapshot 字节一致"
+    );
+    assert_eq!(snapshot_a["cursor"], json!(2));
+    assert_eq!(snapshot_a["lines"], json!(["one", "two"]));
+    assert_eq!(snapshot_b["cursor"], snapshot_a["cursor"]);
+    assert_eq!(snapshot_b["lines"], snapshot_a["lines"]);
+    // 订阅时服务端在 snapshot 之后会先推一帧初始状态，先取走它。
+    assert_eq!(next_event(&mut a, "state").await.1["state"], json!("IDLE"));
+    assert_eq!(next_event(&mut b, "state").await.1["state"], json!("IDLE"));
+
+    feed.set_state("RUNNING");
+    let (_text, state_a) = next_event(&mut a, "state").await;
+    let (_text, state_b) = next_event(&mut b, "state").await;
+    assert_eq!(state_a, state_b);
+    assert_eq!(state_a["state"], json!("RUNNING"));
+
+    feed.push_line("three");
+    feed.set_partial("tail");
+    let (lines_a_text, lines_a) = next_event(&mut a, "lines").await;
+    let (lines_b_text, lines_b) = next_event(&mut b, "lines").await;
+    assert_eq!(lines_a_text, lines_b_text, "两个客户端的增量字节一致");
+    assert_eq!(lines_b, lines_a);
+    assert_eq!(lines_a["cursor"], json!(3));
+    assert_eq!(lines_a["lines"], json!(["three", "tail"]));
+    assert_eq!(lines_a["partial"], json!(true));
+
+    drop(a);
+    drop(b);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminals_are_isolated() {
+    let observer = Observer::new();
+    let main = std::sync::Arc::new(FakeFeed::new("u@h:1", "main"));
+    let worker = std::sync::Arc::new(FakeFeed::new("u@h:1", "worker"));
+    observer.register(main.clone());
+    observer.register(worker.clone());
+    let server = start_server(&observer).await;
+
+    let mut main_client = connect(&server).await;
+    let mut worker_client = connect(&server).await;
+    next_event(&mut main_client, "terminals").await;
+    next_event(&mut worker_client, "terminals").await;
+    subscribe(&mut main_client, Some("main")).await;
+    subscribe(&mut worker_client, Some("worker")).await;
+    next_event(&mut main_client, "snapshot").await;
+    next_event(&mut worker_client, "snapshot").await;
+
+    main.push_line("main-only");
+    let (_text, event) = next_event(&mut main_client, "lines").await;
+    assert_eq!(event["terminal"], json!("main"));
+    assert_eq!(event["lines"], json!(["main-only"]));
+    // 订阅 worker 的客户端不应收到 main 的行。
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            next_event(&mut worker_client, "lines")
+        )
+        .await
+        .is_err(),
+        "另一个终端的行不能串台"
+    );
+
+    worker.push_line("worker-only");
+    let (_text, event) = next_event(&mut worker_client, "lines").await;
+    assert_eq!(event["terminal"], json!("worker"));
+    assert_eq!(event["lines"], json!(["worker-only"]));
+
+    drop(main_client);
+    drop(worker_client);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_join_snapshot_then_cursor_continues() {
+    let observer = Observer::new();
+    let feed = std::sync::Arc::new(FakeFeed::new("u@h:1", "main"));
+    feed.push_line("a");
+    feed.push_line("b");
+    observer.register(feed.clone());
+    let server = start_server(&observer).await;
+
+    let mut early = connect(&server).await;
+    next_event(&mut early, "terminals").await;
+    subscribe(&mut early, Some("main")).await;
+    let (_text, snapshot) = next_event(&mut early, "snapshot").await;
+    assert_eq!(snapshot["cursor"], json!(2));
+
+    feed.push_line("c");
+    let (_text, increment) = next_event(&mut early, "lines").await;
+    assert_eq!(increment["cursor"], json!(3));
+    assert_eq!(increment["lines"], json!(["c"]));
+
+    // 晚加入：先拿完整历史，cursor 正好接在最后一行之后。
+    let mut late = connect(&server).await;
+    next_event(&mut late, "terminals").await;
+    subscribe(&mut late, Some("main")).await;
+    let (_text, late_snapshot) = next_event(&mut late, "snapshot").await;
+    assert_eq!(late_snapshot["cursor"], json!(3));
+    assert_eq!(late_snapshot["lines"], json!(["a", "b", "c"]));
+
+    feed.push_line("d");
+    let (_text, early_next) = next_event(&mut early, "lines").await;
+    let (_text, late_next) = next_event(&mut late, "lines").await;
+    assert_eq!(early_next, late_next);
+    assert_eq!(late_next["cursor"], json!(4));
+    assert_eq!(late_next["lines"], json!(["d"]));
+
+    drop(early);
+    drop(late);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn partial_line_updates_reuse_cursor() {
+    let observer = Observer::new();
+    let feed = std::sync::Arc::new(FakeFeed::new("u@h:1", "main"));
+    feed.push_line("done");
+    feed.set_partial("10%");
+    observer.register(feed.clone());
+    let server = start_server(&observer).await;
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    subscribe(&mut client, Some("main")).await;
+    let (_text, snapshot) = next_event(&mut client, "snapshot").await;
+    assert_eq!(snapshot["cursor"], json!(1));
+    assert_eq!(snapshot["lines"], json!(["done", "10%"]));
+    assert_eq!(snapshot["partial"], json!(true));
+
+    feed.set_partial("100%");
+    let (_text, event) = next_event(&mut client, "lines").await;
+    assert_eq!(event["cursor"], json!(1), "只有当前行更新时 cursor 不前进");
+    assert_eq!(event["lines"], json!(["100%"]));
+    assert_eq!(event["partial"], json!(true));
+
+    feed.clear_partial();
+    feed.push_line("next");
+    let (_text, event) = next_event(&mut client, "lines").await;
+    assert_eq!(event["cursor"], json!(2));
+    assert_eq!(event["lines"], json!(["next"]));
+
+    drop(client);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn disabled_config_does_not_listen() {
+    let observer = Observer::new();
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("占用一个端口");
+    let port = occupied.local_addr().expect("读取端口").port();
+
+    let config = WebConfig {
+        enabled: false,
+        bind: "127.0.0.1".to_string(),
+        port,
+    };
+    let server = start(&config, observer)
+        .await
+        .expect("enabled=false 不应报错");
+    assert!(server.is_none(), "enabled=false 时不应启动服务");
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn occupied_port_fails_startup_with_readable_error() {
+    let observer = Observer::new();
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("占用一个端口");
+    let port = occupied.local_addr().expect("读取端口").port();
+
+    let config = WebConfig {
+        enabled: true,
+        bind: "127.0.0.1".to_string(),
+        port,
+    };
+    let error = match start(&config, observer).await {
+        Ok(_) => panic!("端口被占用时必须启动失败"),
+        Err(error) => error,
+    };
+    let expected = format!("127.0.0.1:{port}");
+    assert!(
+        error.contains(&expected),
+        "错误应指明监听地址与端口 {expected}，实际：{error}"
+    );
+    drop(occupied);
+}
+
+#[tokio::test]
+async fn index_page_is_served_inline() {
+    let observer = Observer::new();
+    let server = start_server(&observer).await;
+    let mut stream = tokio::net::TcpStream::connect(server.addr())
+        .await
+        .expect("连接 HTTP 端口");
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("发送 HTTP 请求");
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("读取 HTTP 响应");
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "首页应返回 200：{text}");
+    assert!(text.contains("ssh-bridge 观察页"));
+    assert!(text.contains("/ws"), "首页脚本应连接 /ws");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn subscribe_all_receives_new_terminal_snapshot() {
+    let observer = Observer::new();
+    observer.register(std::sync::Arc::new(FakeFeed::new("u@h:1", "main")));
+    let server = start_server(&observer).await;
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    send(&mut client, json!({"type": "subscribe"})).await;
+    let (_text, snapshot) = next_event(&mut client, "snapshot").await;
+    assert_eq!(snapshot["terminal"], json!("main"));
+
+    let worker = std::sync::Arc::new(FakeFeed::new("u@h:1", "worker"));
+    worker.push_line("hello");
+    observer.register(worker);
+    let (_text, notice) = next_event(&mut client, "terminals").await;
+    let terminals = notice["list"].as_array().expect("terminals.list 应是数组");
+    assert_eq!(terminals.len(), 2, "注册新终端后应推送更新列表");
+    let (_text, snapshot) = next_event(&mut client, "snapshot").await;
+    assert_eq!(snapshot["terminal"], json!("worker"));
+    assert_eq!(snapshot["lines"], json!(["hello"]));
+
+    drop(client);
+    server.shutdown().await;
+}

@@ -65,6 +65,14 @@
 //! max_lines = 10000
 //! spill_dir = "~/.ssh_bridge/scrollback"
 //!
+//! # 本地 Web 观察页（可选）。默认开启并只监听回环；enabled=false 时不绑定端口。
+//! # 环境变量 SSH_BRIDGE_WEB_BIND / SSH_BRIDGE_WEB_PORT 覆盖监听参数。
+//! # 没有鉴权：把 bind 改成非回环地址等于把只读画面暴露给该网段。
+//! [web]
+//! enabled = true
+//! bind = "127.0.0.1"
+//! port = 9527
+//!
 //! # 传输专用配置（可选）。这些字段与 mode 无关：写了沙箱/上限就生效。
 //! [transfer]
 //! max_entry_bytes = 67108864      # 单条目源文件大小上限，默认 64 MiB
@@ -117,6 +125,7 @@ use std::path::{Path, PathBuf};
 
 use crate::audit::AuditSettings;
 use crate::scrollback::ScrollbackSettings;
+use crate::web::WebConfig;
 
 /// 策略模式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -243,6 +252,8 @@ pub struct PolicyConfig {
     audit: AuditSettings,
     /// 回看缓冲的内存上限与落盘目录。
     scrollback: ScrollbackSettings,
+    /// 本地 Web 观察页的监听配置。
+    web: WebConfig,
     /// 不允许模型用 shell 写入的本机路径（审计文件、配置目录/文件）。
     protected: Vec<ProtectedPath>,
 }
@@ -258,6 +269,7 @@ impl Default for PolicyConfig {
             transfer: TransferConfig::default(),
             audit: AuditSettings::default(),
             scrollback: ScrollbackSettings::default(),
+            web: WebConfig::default(),
             protected: Vec::new(),
         };
         config.rebuild_protected(None);
@@ -367,7 +379,7 @@ impl PolicyConfig {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let mut config = Self::default();
-                config.apply_runtime(path);
+                config.apply_runtime(path)?;
                 return Ok(config);
             }
             Err(error) => {
@@ -376,7 +388,7 @@ impl PolicyConfig {
         };
         let mut config = Self::parse(&content)
             .map_err(|message| format!("策略配置 {} 无法使用：{message}", path.display()))?;
-        config.apply_runtime(path);
+        config.apply_runtime(path)?;
         Ok(config)
     }
 
@@ -404,6 +416,11 @@ impl PolicyConfig {
         let scrollback = match raw.scrollback {
             Some(raw) => ScrollbackSettings::from_section(raw.max_lines, raw.spill_dir.as_deref())?,
             None => ScrollbackSettings::default(),
+        };
+        let web = match raw.web {
+            Some(raw) => WebConfig::from_section(raw.enabled, raw.bind.as_deref(), raw.port)
+                .map_err(|message| format!("[web] 段无法使用：{message}"))?,
+            None => WebConfig::default(),
         };
 
         let mut hosts = Vec::new();
@@ -448,18 +465,21 @@ impl PolicyConfig {
             transfer,
             audit,
             scrollback,
+            web,
             protected: Vec::new(),
         };
         config.rebuild_protected(None);
         Ok(config)
     }
 
-    /// 应用运行时上下文：环境变量覆盖审计路径；保护实际加载的配置文件。
+    /// 应用运行时上下文：环境变量覆盖审计、回看与 Web 监听参数；保护实际加载的配置文件。
     /// 只在 [`Self::load`] 里调用，保证生产路径与环境变量一致。
-    fn apply_runtime(&mut self, config_path: &Path) {
+    fn apply_runtime(&mut self, config_path: &Path) -> Result<(), String> {
         self.audit = self.audit.clone().with_env();
         self.scrollback = self.scrollback.clone().with_env();
+        self.web = self.web.clone().with_env()?;
         self.rebuild_protected(Some(config_path));
+        Ok(())
     }
 
     /// 重建「模型不得写入」的路径清单。`config_path` 为实际加载的策略文件
@@ -502,6 +522,11 @@ impl PolicyConfig {
     /// 回看缓冲的内存上限与落盘目录。
     pub fn scrollback(&self) -> &ScrollbackSettings {
         &self.scrollback
+    }
+
+    /// 本地 Web 观察页的监听配置。
+    pub fn web(&self) -> &WebConfig {
+        &self.web
     }
 
     /// 传输专用配置（沙箱与大小上限）。
@@ -730,6 +755,15 @@ struct RawConfig {
     transfer: Option<RawTransfer>,
     audit: Option<RawAudit>,
     scrollback: Option<RawScrollback>,
+    web: Option<RawWeb>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWeb {
+    enabled: Option<bool>,
+    bind: Option<String>,
+    port: Option<u16>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3265,5 +3299,29 @@ command = "ls"
                 Decision::Allow => panic!("主机 {host} 上也必须拒绝写审计文件"),
             }
         }
+    }
+
+    #[test]
+    fn web_section_defaults_and_overrides() {
+        let defaults = PolicyConfig::default();
+        assert_eq!(defaults.web(), &WebConfig::default());
+        assert!(defaults.web().enabled);
+        assert_eq!(defaults.web().bind, "127.0.0.1");
+        assert_eq!(defaults.web().port, 9527);
+
+        let config =
+            PolicyConfig::parse("[web]\nenabled = false\nbind = \"0.0.0.0\"\nport = 12345\n")
+                .expect("[web] 合法配置应可解析");
+        assert!(!config.web().enabled);
+        assert_eq!(config.web().bind, "0.0.0.0");
+        assert_eq!(config.web().port, 12345);
+
+        let error =
+            PolicyConfig::parse("[web]\nbind = \"   \"\n").expect_err("空白 bind 必须被拒绝");
+        assert!(error.contains("web.bind"), "{error}");
+
+        let unknown =
+            PolicyConfig::parse("[web]\nlisteners = 2\n").expect_err("未知 [web] 字段必须被拒绝");
+        assert!(unknown.contains("listeners"), "{unknown}");
     }
 }

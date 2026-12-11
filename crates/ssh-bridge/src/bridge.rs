@@ -35,6 +35,7 @@ use crate::terminal::{
     WaitCondition, WaitRequest,
 };
 use crate::transfer::TransferParams;
+use crate::web::{self, WebConfig};
 
 /// `terminal_exec` 的参数。`deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -781,7 +782,15 @@ fn transfer_audit(payload: &Value) -> (Option<u64>, Option<Vec<TransferAuditEntr
 
 /// 以 stdio 启动 MCP 服务，直到客户端关闭连接。
 pub async fn serve_stdio(host_key_policy: HostKeyPolicy) -> Result<(), String> {
-    let service = SshBridge::new(host_key_policy)
+    let bridge = SshBridge::new(host_key_policy);
+    // Web 观察页与 MCP 共用终端池的注册表。绑定失败在这里直接返回，
+    // 由 main 以非零退出码结束，绝不静默降级成「没有观察页」。
+    let web_config = match bridge.policy.as_ref() {
+        Ok(policy) => policy.web().clone(),
+        Err(_) => WebConfig::default().with_env()?,
+    };
+    let _web = web::start(&web_config, bridge.terminals.observer()).await?;
+    let service = bridge
         .serve(stdio())
         .await
         .map_err(|error| format!("MCP 启动失败：{error}"))?;

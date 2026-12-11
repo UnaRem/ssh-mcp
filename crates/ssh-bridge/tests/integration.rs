@@ -4,7 +4,7 @@
 //! 每次启动一个独立的桥进程，并把它指向隔离的 known_hosts / ssh config 文件。
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,12 +92,17 @@ impl Mcp {
         known_hosts_entry: Option<&str>,
         policy_config: Option<&str>,
     ) -> Self {
-        Self::start_full(password, known_hosts_entry, policy_config, None, None)
+        Self::start_full(password, known_hosts_entry, policy_config, None, None, None)
+    }
+
+    /// 用指定 Web 观察页端口启动（`None` 使用系统分配的端口，避免用例互相抢占 9527）。
+    fn start_with_web_port(password: &str, web_port: Option<u16>) -> Self {
+        Self::start_full(password, None, None, None, None, web_port)
     }
 
     /// 用自定义审计路径启动（验证写失败不阻断调用）。
     fn start_with_audit(password: &str, audit_path: PathBuf) -> Self {
-        Self::start_full(password, None, None, Some(audit_path), None)
+        Self::start_full(password, None, None, Some(audit_path), None, None)
     }
 
     /// 用自定义策略配置启动，并把回看落盘目录注入临时目录。
@@ -106,7 +111,7 @@ impl Mcp {
         policy_config: Option<&str>,
         spill_dir: PathBuf,
     ) -> Self {
-        Self::start_full(password, None, policy_config, None, Some(spill_dir))
+        Self::start_full(password, None, policy_config, None, Some(spill_dir), None)
     }
 
     /// 审计文件固定落在工作目录里，避免用例写到用户 home。
@@ -120,6 +125,7 @@ impl Mcp {
         policy_config: Option<&str>,
         audit_path: Option<PathBuf>,
         spill_dir: Option<PathBuf>,
+        web_port: Option<u16>,
     ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
@@ -153,6 +159,8 @@ impl Mcp {
         if let Some(spill_dir) = spill_dir {
             command.env("SSH_BRIDGE_SCROLLBACK_DIR", spill_dir);
         }
+        // 每来个桥进程都开一个观察页：用 0 让系统分配随机端口，避免测试间抢 9527。
+        command.env("SSH_BRIDGE_WEB_PORT", web_port.unwrap_or(0).to_string());
         command
             .env("SSH_BRIDGE_PASSWORD", password)
             .env("SSH_BRIDGE_KNOWN_HOSTS", &known_hosts)
@@ -3518,4 +3526,159 @@ fn reconnect_failure_reports_connect_failed_and_recovers_after_restart() {
         "恢复后应重连并提醒：{recovered}"
     );
     assert_eq!(stdout_of(&recovered), format!("{home}\n"));
+}
+
+/// 真实靶机上的 Web 观察页：终端跑 `seq 1 50`，浏览器等价客户端应收到对应行。
+#[test]
+fn web_observer_streams_terminal_output_from_target() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    // 先占一个随机端口再释放，让子进程用固定端口启动观察页。
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("探测空闲端口");
+    let port = probe.local_addr().expect("读取端口").port();
+    drop(probe);
+
+    let mut mcp = Mcp::start_with_web_port(&target.password, Some(port));
+    mcp.initialize();
+
+    let (sender, receiver) = channel::<Value>();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_thread = stop.clone();
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let socket_thread = thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("创建 WebSocket 测试运行时");
+        runtime.block_on(async move {
+            use futures_util::SinkExt;
+            use futures_util::StreamExt;
+            use tokio_tungstenite::tungstenite::Message;
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut socket = loop {
+                match tokio_tungstenite::connect_async(&url).await {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if Instant::now() < deadline => {
+                        eprintln!("等待观察页就绪：{error}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(error) => {
+                        eprintln!("无法连接观察页 {url}：{error}");
+                        return;
+                    }
+                }
+            };
+            let subscribe = json!({"type": "subscribe"}).to_string();
+            if socket.send(Message::Text(subscribe.into())).await.is_err() {
+                return;
+            }
+            while !stop_thread.load(Ordering::Relaxed) {
+                match tokio::time::timeout(Duration::from_millis(500), socket.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text)
+                            && sender.send(value).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(Some(Ok(_))) => {}
+                    Ok(Some(Err(_))) | Ok(None) => return,
+                    Err(_) => {}
+                }
+            }
+        });
+    });
+
+    let host = target.spec();
+    assert_ok(&mcp.exec(&host, "seq 1 50", Some(10_000)));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen_fifty = false;
+    while Instant::now() < deadline {
+        match receiver.recv_timeout(Duration::from_millis(300)) {
+            Ok(event) => {
+                if event.get("type").and_then(Value::as_str) != Some("lines")
+                    && event.get("type").and_then(Value::as_str) != Some("snapshot")
+                {
+                    continue;
+                }
+                if event.get("terminal").and_then(Value::as_str) != Some("main") {
+                    continue;
+                }
+                if let Some(lines) = event.get("lines").and_then(Value::as_array)
+                    && lines.iter().any(|line| line.as_str() == Some("50"))
+                {
+                    seen_fifty = true;
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = socket_thread.join();
+    assert!(
+        seen_fifty,
+        "观察页应收到终端 main 上 seq 1 50 的输出（含最后一行 50）"
+    );
+}
+
+/// 端口被占用时进程必须以非零退出码失败，并在 stderr 指明地址与端口，不能静默降级。
+#[test]
+fn web_port_in_use_fails_startup_with_readable_stderr() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("占用一个端口");
+    let port = occupied.local_addr().expect("读取端口").port();
+    let work_dir = std::env::temp_dir().join(format!(
+        "ssh-bridge-web-occupy-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&work_dir).expect("创建测试临时目录");
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ssh-bridge"))
+        .env("SSH_BRIDGE_CONFIG", work_dir.join("missing_policy.toml"))
+        .env("SSH_BRIDGE_KNOWN_HOSTS", work_dir.join("known_hosts"))
+        .env("SSH_BRIDGE_SSH_CONFIG", work_dir.join("missing_ssh_config"))
+        .env("SSH_BRIDGE_AUDIT", work_dir.join("audit.jsonl"))
+        .env(
+            "SSH_BRIDGE_LOCAL_CONFIG",
+            work_dir.join("missing_credentials.toml"),
+        )
+        .env("SSH_BRIDGE_WEB_BIND", "127.0.0.1")
+        .env("SSH_BRIDGE_WEB_PORT", port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动 ssh-bridge 子进程");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("等待子进程状态") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("端口被占用时进程应在 10 秒内退出");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("子进程 stderr 已管道")
+        .read_to_string(&mut stderr)
+        .expect("读取子进程 stderr");
+
+    assert!(!status.success(), "端口被占用时必须非零退出：{status}");
+    let expected = format!("{port}");
+    assert!(
+        stderr.contains("127.0.0.1") && stderr.contains(&expected),
+        "stderr 应指明监听地址与端口 {expected}：{stderr}"
+    );
+    drop(occupied);
 }

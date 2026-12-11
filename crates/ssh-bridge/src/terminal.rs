@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::Target;
@@ -27,6 +28,7 @@ use crate::error::ToolError;
 use crate::screen::ScreenBuffer;
 use crate::scrollback::{ScrollbackSettings, SpillWriter};
 use crate::ssh::{ConnectionGuard, ConnectionKind, SshPool, TerminalChannel};
+use crate::web::{FeedDelta, FeedInfo, FeedSnapshot, Observer, SNAPSHOT_MAX_BYTES, TerminalFeed};
 
 /// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
 pub const DEFAULT_TERMINAL: &str = "main";
@@ -216,6 +218,8 @@ struct PoolInner {
     ssh: SshPool,
     /// 每终端每流的回看上限与落盘目录；进程启动时固定。
     scrollback: ScrollbackSettings,
+    /// Web 观察页的终端注册表；终端建立时登记、销毁时注销。
+    observer: Observer,
     hosts: Mutex<HashMap<String, Arc<HostTerminals>>>,
 }
 
@@ -244,9 +248,15 @@ impl TerminalPool {
             inner: Arc::new(PoolInner {
                 ssh,
                 scrollback,
+                observer: Observer::new(),
                 hosts: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// 观察页共享的终端注册表；与终端池是同一个实例。
+    pub fn observer(&self) -> Observer {
+        self.inner.observer.clone()
     }
 
     /// 在当前主机上执行一条命令；省略终端（或显式点名 `main`）时落到默认终端，
@@ -371,6 +381,7 @@ impl TerminalPool {
             host.target.clone(),
             &self.inner.ssh,
             &self.inner.scrollback,
+            &self.inner.observer,
         )
         .await?;
         let kind = spawned.created_via;
@@ -419,6 +430,7 @@ impl TerminalPool {
             host.target.clone(),
             &self.inner.ssh,
             &self.inner.scrollback,
+            &self.inner.observer,
         )
         .await?;
         let info = terminal.info();
@@ -568,6 +580,23 @@ struct Terminal {
     waiting: Arc<AtomicBool>,
     /// 这个终端的通道建立时，SSH 连接是新建还是复用。
     created_via: ConnectionKind,
+    /// Web 观察页的注册表；Drop 时注销该终端。
+    observer: Option<Observer>,
+    /// 本终端在注册表里的那一份 feed；Drop 时按身份注销，避免误删同名后继。
+    feed: StdMutex<Option<Arc<dyn TerminalFeed>>>,
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let feed = self
+            .feed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let (Some(observer), Some(feed)) = (&self.observer, feed) {
+            observer.unregister_feed(&feed);
+        }
+    }
 }
 
 /// 一次执行失败的来源，决定终端池能否安全地重放命令。
@@ -612,6 +641,8 @@ struct Shared {
     last_activity: Option<std::time::Instant>,
     /// 新增屏幕行或状态变化时唤醒等待者；单等待者，`notify_one` 足够。
     notify: Arc<Notify>,
+    /// Web 观察页的变化版本号；每次屏幕或状态变化都推进，多个观察者各持一个订阅。
+    revision: watch::Sender<u64>,
 }
 
 impl Shared {
@@ -623,6 +654,7 @@ impl Shared {
 
     /// 按终端与配置建立两个流的缓冲；每流各自独立落盘。
     fn new_with(host: &str, terminal: &str, scrollback: &ScrollbackSettings) -> Self {
+        let (revision, _receiver) = watch::channel(0u64);
         Self {
             stdout: OutputBuffer::new(
                 scrollback.max_lines,
@@ -641,6 +673,7 @@ impl Shared {
             active_nonce: None,
             last_activity: None,
             notify: Arc::new(Notify::new()),
+            revision,
         }
     }
 
@@ -671,6 +704,14 @@ impl Shared {
     fn touch(&mut self) {
         self.last_activity = Some(std::time::Instant::now());
         self.notify.notify_one();
+        self.bump();
+    }
+
+    /// 推进观察页的版本号，让所有 WS 观察者各取所需。
+    /// 没有观察者时 `send` 会失败，这是正常情况，忽略即可。
+    fn bump(&mut self) {
+        let next = *self.revision.borrow() + 1;
+        let _ = self.revision.send(next);
     }
 }
 
@@ -702,6 +743,7 @@ impl Terminal {
         target: Target,
         ssh: &SshPool,
         scrollback: &ScrollbackSettings,
+        observer: &Observer,
     ) -> Result<Arc<Terminal>, ToolError> {
         let TerminalChannel {
             channel,
@@ -736,11 +778,26 @@ impl Terminal {
             }),
             waiting: Arc::new(AtomicBool::new(false)),
             created_via: connection,
+            observer: Some(observer.clone()),
+            feed: StdMutex::new(None),
         });
         if let Err(error) = terminal.start_shell().await {
             terminal.shutdown().await;
             return Err(error);
         }
+        // shell 启动成功后才登记：启动失败的终端不会在观察页留下幽灵 Tab。
+        let feed: Arc<dyn TerminalFeed> = Arc::new(ObserverFeed {
+            host: terminal.target.key(),
+            terminal: terminal.id.clone(),
+            label: terminal.label.clone(),
+            is_default: terminal.id == DEFAULT_TERMINAL,
+            shared: terminal.shared.clone(),
+        });
+        observer.register(feed.clone());
+        *terminal
+            .feed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(feed);
         Ok(terminal)
     }
 
@@ -803,6 +860,7 @@ impl Terminal {
             let mut shared = lock_shared(&self.shared);
             shared.active_nonce = Some(nonce.clone());
             shared.state = TerminalState::Running;
+            shared.bump();
         }
         let Some(writer) = core.writer.as_ref() else {
             return Err(ToolError::Internal(format!(
@@ -883,6 +941,7 @@ impl Terminal {
             let mut shared = lock_shared(&self.shared);
             shared.state = TerminalState::Running;
             shared.active_nonce = Some(nonce.clone());
+            shared.bump();
             (shared.stdout.next_seq(), shared.stderr.next_seq())
         };
 
@@ -1100,6 +1159,7 @@ impl Terminal {
             shared.alive = false;
             shared.death_reason = Some("终端已关闭".to_string());
             shared.notify.notify_one();
+            shared.bump();
         }
         let mut core = self.core.lock().await;
         if let Some(writer) = core.writer.as_ref() {
@@ -1123,6 +1183,7 @@ impl Terminal {
             shared.death_reason = Some("终端已停止".to_string());
             shared.state = TerminalState::Idle;
             shared.notify.notify_one();
+            shared.bump();
         }
         let mut core = self.core.lock().await;
         if let Some(writer) = core.writer.take() {
@@ -1133,6 +1194,64 @@ impl Terminal {
             reader.abort();
             let _ = reader.await;
         }
+    }
+}
+
+/// 一个终端在 Web 观察页里的数据源：直接读共享屏幕缓冲，不额外复制输出。
+struct ObserverFeed {
+    host: String,
+    terminal: String,
+    label: Option<String>,
+    is_default: bool,
+    shared: Arc<StdMutex<Shared>>,
+}
+
+impl TerminalFeed for ObserverFeed {
+    fn info(&self) -> FeedInfo {
+        FeedInfo {
+            host: self.host.clone(),
+            terminal: self.terminal.clone(),
+            label: self.label.clone(),
+            is_default: self.is_default,
+        }
+    }
+
+    fn state(&self) -> String {
+        lock_shared(&self.shared).state.as_str().to_string()
+    }
+
+    fn snapshot(&self, max_lines: usize) -> FeedSnapshot {
+        let shared = lock_shared(&self.shared);
+        let page = shared
+            .screen
+            .snapshot_lines(None, max_lines, SNAPSHOT_MAX_BYTES);
+        // 观察协议里的 cursor 只数「已结束的行」；未结束的当前行靠 partial 标记覆盖。
+        let cursor = if page.partial {
+            page.cursor.saturating_sub(1)
+        } else {
+            page.cursor
+        };
+        FeedSnapshot {
+            cursor,
+            total_lines: page.total_lines,
+            lines: page.lines,
+            partial: page.partial,
+        }
+    }
+
+    fn delta_since(&self, cursor: u64) -> FeedDelta {
+        let shared = lock_shared(&self.shared);
+        let page = shared.screen.delta_lines(cursor);
+        FeedDelta {
+            cursor: page.cursor,
+            total_lines: page.total_lines,
+            lines: page.lines,
+            partial: page.partial,
+        }
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        lock_shared(&self.shared).revision.subscribe()
     }
 }
 
@@ -1262,8 +1381,9 @@ async fn reader_loop(
             shared.last_exit_code = Some(status);
         }
         shared.death_reason = Some(reason);
-        // 终止也是状态变化：唤醒正在等待 exit / idle / pattern 的调用方。
+        // 终止也是状态变化：唤醒正在等待 exit / idle / pattern 的调用方与观察页。
         shared.notify.notify_one();
+        shared.bump();
     }
     let _ = events.send(ReaderEvent::Closed);
 }
@@ -1311,6 +1431,7 @@ fn feed_stdout(
         shared.pwd = Some(frame.pwd);
         shared.last_exit_code = frame.exit_code;
         shared.state = TerminalState::Idle;
+        shared.bump();
         events.push(ReaderEvent::Frame { nonce: frame.nonce });
     }
 }
@@ -1856,5 +1977,34 @@ mod tests {
         assert!(validate_terminal_id("../etc").is_err());
         assert!(validate_terminal_id("").is_err());
         assert!(validate_terminal_id(&"a".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn observer_feed_cursor_only_counts_committed_lines() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        lock_shared(&shared).screen.push_bytes(b"a\nb\nc");
+        let feed = ObserverFeed {
+            host: "u@h:1".to_string(),
+            terminal: "main".to_string(),
+            label: None,
+            is_default: true,
+            shared: shared.clone(),
+        };
+
+        let snapshot = feed.snapshot(100);
+        assert_eq!(snapshot.cursor, 2, "c 尚未换行，cursor 只到 b");
+        assert_eq!(snapshot.lines, ["a", "b", "c"]);
+        assert!(snapshot.partial);
+
+        let delta = feed.delta_since(2);
+        assert_eq!(delta.cursor, 2, "只有未结束的当前行时 cursor 不前进");
+        assert_eq!(delta.lines, ["c"]);
+        assert!(delta.partial);
+
+        lock_shared(&shared).screen.push_bytes(b"\nd\n");
+        let delta = feed.delta_since(2);
+        assert_eq!(delta.cursor, 4);
+        assert_eq!(delta.lines, ["c", "d"], "补发完成后的 c 与新的 d");
+        assert!(!delta.partial);
     }
 }

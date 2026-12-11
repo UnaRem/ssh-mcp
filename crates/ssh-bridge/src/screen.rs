@@ -49,6 +49,18 @@ enum Escape {
     StringEsc,
 }
 
+/// 按行拆分的屏幕视图，供 Web 观察页使用。
+///
+/// `cursor` 是本次最后一行（含尚未结束的当前行）的序号；`partial` 为真表示
+/// `lines` 的最后一条仍是未换行结束的当前行，后续更新会重复下发同一条以覆盖它。
+#[derive(Debug)]
+pub struct ScreenLines {
+    pub cursor: u64,
+    pub total_lines: u64,
+    pub lines: Vec<String>,
+    pub partial: bool,
+}
+
 /// 一次读屏的结果。行号在每行创建时分配，行长变化不改变行号。
 #[derive(Debug)]
 pub struct ScreenPage {
@@ -193,6 +205,99 @@ impl ScreenBuffer {
             total_lines: self.total_lines,
             text,
             line_count,
+        }
+    }
+
+    /// 取屏幕内容并按行拆分，供 Web 观察页的 snapshot 使用。
+    ///
+    /// 与 [`Self::snapshot`] 相同的行选择与字节预算：`since` 给定时只取行号更大的行，
+    /// 否则取末尾 `limit_lines` 行；超预算时少给，绝不拆开已选中的行（第一条超预算时
+    /// 按字符边界截断）。每行不带换行符，`partial` 标记最后一条是否尚未结束。
+    pub fn snapshot_lines(
+        &self,
+        since: Option<u64>,
+        limit_lines: usize,
+        max_bytes: usize,
+    ) -> ScreenLines {
+        let committed = self.lines.len();
+        let candidates = committed + usize::from(self.current_seq.is_some());
+        let start = match since {
+            Some(cursor) => self
+                .lines
+                .iter()
+                .position(|line| line.seq > cursor)
+                .unwrap_or(committed),
+            None => candidates.saturating_sub(limit_lines),
+        };
+
+        let mut lines: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        let mut cursor = 0u64;
+        let mut partial = false;
+        for index in start..candidates {
+            let (seq, chars, complete) = match self.lines.get(index) {
+                Some(line) => (line.seq, line.chars.as_slice(), true),
+                None => match self.current_seq {
+                    Some(seq) => (seq, self.current.as_slice(), false),
+                    None => break,
+                },
+            };
+            let line_bytes = chars.iter().map(|ch| ch.len_utf8()).sum::<usize>();
+            let needed = line_bytes + usize::from(complete);
+            if used + needed > max_bytes {
+                if lines.is_empty() {
+                    // 第一条就放不下：按字符边界截断后仍然给它，避免调用者拿不到任何内容。
+                    let budget = max_bytes.saturating_sub(used);
+                    let mut piece = String::new();
+                    for ch in chars {
+                        if piece.len() + ch.len_utf8() > budget {
+                            break;
+                        }
+                        piece.push(*ch);
+                    }
+                    lines.push(piece);
+                    cursor = seq;
+                    partial = !complete;
+                }
+                break;
+            }
+            lines.push(chars.iter().collect());
+            used += needed;
+            cursor = seq;
+            partial = !complete;
+        }
+        if lines.is_empty() {
+            cursor = self.total_lines;
+            partial = false;
+        }
+
+        ScreenLines {
+            cursor,
+            total_lines: self.total_lines,
+            lines,
+            partial,
+        }
+    }
+
+    /// 取 `since` 之后的增量行：已结束的行不会重复，未结束的当前行每次都会带上，
+    /// 由调用方按 `partial` 覆盖上一次下发的尾部。
+    pub fn delta_lines(&self, since: u64) -> ScreenLines {
+        let mut lines: Vec<String> = Vec::new();
+        let mut cursor = since;
+        for (seq, chars) in self.committed_since(since) {
+            lines.push(chars.iter().collect());
+            cursor = seq;
+        }
+        let mut partial = false;
+        if let Some((_seq, chars)) = self.current_line() {
+            lines.push(chars.iter().collect());
+            partial = true;
+        }
+        ScreenLines {
+            cursor,
+            total_lines: self.total_lines,
+            lines,
+            partial,
         }
     }
 
