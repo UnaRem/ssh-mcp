@@ -57,6 +57,12 @@ impl<'de> Deserialize<'de> for TransferParams {
 }
 
 impl TransferParams {
+    /// 参数里声明的目标主机。形状不成立时也可能拿不到，因此返回 `Option`；
+    /// 它只用于把该主机待派发的「环境已重置」提醒带回本次结果。
+    pub fn host(&self) -> Option<&str> {
+        self.0.get("host").and_then(Value::as_str)
+    }
+
     /// 解析两种形状并做条目级校验；形状不对时附带可复制的示例。
     pub fn into_request(self) -> Result<TransferRequest, ToolError> {
         let shape: TransferShape = serde_json::from_value(self.0).map_err(|error| {

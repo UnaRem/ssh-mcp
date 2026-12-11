@@ -25,7 +25,7 @@ use tokio::task::JoinHandle;
 use crate::config::Target;
 use crate::error::ToolError;
 use crate::screen::ScreenBuffer;
-use crate::ssh::{ConnectionKind, SshPool};
+use crate::ssh::{ConnectionGuard, ConnectionKind, SshPool, TerminalChannel};
 
 /// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
 pub const DEFAULT_TERMINAL: &str = "main";
@@ -49,6 +49,9 @@ pub const DEFAULT_QUIET_MS: u64 = 500;
 pub const MAX_QUIET_MS: u64 = 5_000;
 /// 打开远端 shell 并收到首个哨兵的等待上限。
 const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 通道读端结束后的判定宽限期：连接整体断开还是只有 shell 自己退出。
+/// keepalive 间隔是 30 秒，但 TCP 关闭会立刻反映到连接任务上，250ms 足够区分。
+const CONNECTION_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 const SENTINEL_TAG: &[u8] = b"\x01MCPEND\x01";
 const SEP: u8 = 0x01;
 /// 远端 shell 的启动命令：无 rc、无 profile、从 stdin 读命令。
@@ -246,11 +249,30 @@ impl TerminalPool {
         timeout: std::time::Duration,
     ) -> Result<ExecOutcome, ToolError> {
         let host = self.host(target).await;
-        let (terminal, created_via) = self.acquire(&host, terminal).await?;
+        self.ensure_healthy(&host).await?;
+        let (handle, created_via) = self.acquire(&host, terminal).await?;
 
-        let mut outcome = terminal.execute(command, timeout).await?;
-        outcome.connection = created_via.unwrap_or(ConnectionKind::Reused);
-        Ok(outcome)
+        match handle.execute(command, timeout).await {
+            Ok(outcome) => Ok(with_connection(outcome, created_via)),
+            Err(ExecError::Tool(error)) => Err(error),
+            // 命令还没发出去：重连后在新终端上安全重放一次。
+            Err(ExecError::NotSent(error)) => {
+                self.recover(&host, error.to_string(), handle.epoch())
+                    .await?;
+                let (rebuilt, created_via) = self.acquire(&host, terminal).await?;
+                rebuilt
+                    .execute(command, timeout)
+                    .await
+                    .map(|outcome| with_connection(outcome, created_via))
+                    .map_err(ExecError::into_tool)
+            }
+            // 命令已经发出：只重连、不重放，否则可能重复副作用。
+            Err(ExecError::InFlight(error)) => {
+                self.recover(&host, error.to_string(), handle.epoch())
+                    .await?;
+                Err(error)
+            }
+        }
     }
 
     /// 在服务端等待一个条件成立；等待期间不占模型轮次，也不阻塞其它终端。
@@ -262,8 +284,57 @@ impl TerminalPool {
         request: WaitRequest,
     ) -> Result<WaitResult, ToolError> {
         let host = self.host(target).await;
+        self.ensure_healthy(&host).await?;
         let (terminal, _) = self.acquire(&host, terminal).await?;
         terminal.wait(request).await
+    }
+
+    /// 连接层已断开时先恢复该主机：作废旧一代终端并在预算内重连；
+    /// 从未建连或连接仍健康时什么也不做。
+    async fn ensure_healthy(&self, host: &Arc<HostTerminals>) -> Result<(), ToolError> {
+        if !self.inner.ssh.connection_lost(&host.target).await {
+            return Ok(());
+        }
+        let epoch = self
+            .inner
+            .ssh
+            .current_epoch(&host.target)
+            .await
+            .unwrap_or(0);
+        self.recover(host, "SSH 连接已断开".to_string(), epoch)
+            .await
+    }
+
+    /// 断线恢复：标记这一代连接、丢弃旧一代终端、重连。
+    /// 另一路调用若已完成重连，这里只会清掉旧终端，不会重复重连。
+    async fn recover(
+        &self,
+        host: &Arc<HostTerminals>,
+        reason: String,
+        epoch: u64,
+    ) -> Result<(), ToolError> {
+        self.inner
+            .ssh
+            .mark_broken(&host.target, reason, epoch)
+            .await;
+        let connection = self.inner.ssh.ensure_connected(&host.target).await?;
+        let current = connection.epoch();
+        let stale: Vec<Arc<Terminal>> = {
+            let mut state = host.state.lock().await;
+            let ids: Vec<String> = state
+                .terminals
+                .iter()
+                .filter(|(_, terminal)| terminal.epoch() != current)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| state.terminals.remove(&id))
+                .collect()
+        };
+        for terminal in stale {
+            terminal.shutdown().await;
+        }
+        Ok(())
     }
 
     /// 取一个终端；默认终端不存在时惰性创建。返回新建时使用的连接种类。
@@ -307,6 +378,7 @@ impl TerminalPool {
     ) -> Result<TerminalInfo, ToolError> {
         let label = normalize_label(label)?;
         let host = self.host(target).await;
+        self.ensure_healthy(&host).await?;
         let mut state = host.state.lock().await;
         let id = match terminal {
             Some(raw) => {
@@ -338,14 +410,15 @@ impl TerminalPool {
     }
 
     /// 列出该主机上的活动终端。
-    pub async fn list(&self, target: &Target) -> HostListing {
+    pub async fn list(&self, target: &Target) -> Result<HostListing, ToolError> {
         let host = self.host(target).await;
+        self.ensure_healthy(&host).await?;
         let state = host.state.lock().await;
-        HostListing {
+        Ok(HostListing {
             host: target.key(),
             default_terminal: DEFAULT_TERMINAL.to_string(),
             terminals: state.infos(),
-        }
+        })
     }
 
     /// 读取一个终端的可见屏幕。默认终端尚未使用时返回空屏，不为此建立连接；
@@ -358,6 +431,7 @@ impl TerminalPool {
         lines: usize,
     ) -> Result<ScreenReading, ToolError> {
         let host = self.host(target).await;
+        self.ensure_healthy(&host).await?;
         let state = host.state.lock().await;
         let id = terminal.unwrap_or(DEFAULT_TERMINAL);
         match state.terminals.get(id) {
@@ -381,6 +455,7 @@ impl TerminalPool {
     /// 关闭一个派生终端。默认终端不可关闭。
     pub async fn close(&self, target: &Target, id: &str) -> Result<(), ToolError> {
         let host = self.host(target).await;
+        self.ensure_healthy(&host).await?;
         let terminal = {
             let mut state = host.state.lock().await;
             if id == DEFAULT_TERMINAL {
@@ -421,6 +496,12 @@ impl TerminalPool {
     }
 }
 
+/// 把新建终端时用的连接种类写进结果；沿用已有终端时按复用上报。
+fn with_connection(mut outcome: ExecOutcome, created_via: Option<ConnectionKind>) -> ExecOutcome {
+    outcome.connection = created_via.unwrap_or(ConnectionKind::Reused);
+    outcome
+}
+
 fn validate_terminal_id(raw: &str) -> Result<String, ToolError> {
     let id = raw.trim();
     let valid = !id.is_empty()
@@ -459,6 +540,8 @@ struct Terminal {
     id: String,
     label: Option<String>,
     target: Target,
+    /// 这个终端所属的连接；用来判断连接是否已经换代或断开。
+    connection: ConnectionGuard,
     shared: Arc<StdMutex<Shared>>,
     /// 一把锁串行化同一终端的命令；不同终端各持一把，互不阻塞。
     core: Mutex<Core>,
@@ -466,6 +549,24 @@ struct Terminal {
     waiting: Arc<AtomicBool>,
     /// 这个终端的通道建立时，SSH 连接是新建还是复用。
     created_via: ConnectionKind,
+}
+
+/// 一次执行失败的来源，决定终端池能否安全地重放命令。
+enum ExecError {
+    /// 纯参数或终端状态问题，与连接无关。
+    Tool(ToolError),
+    /// 连接在命令发出前就断了：重连后可以安全重放。
+    NotSent(ToolError),
+    /// 命令已发出但连接断开，结果不可判定：只重连、不重放。
+    InFlight(ToolError),
+}
+
+impl ExecError {
+    fn into_tool(self) -> ToolError {
+        match self {
+            Self::Tool(error) | Self::NotSent(error) | Self::InFlight(error) => error,
+        }
+    }
 }
 
 /// 只有单飞命令才需要的东西：写半通道与读任务的事件队列。
@@ -546,7 +647,11 @@ impl Terminal {
         target: Target,
         ssh: &SshPool,
     ) -> Result<Arc<Terminal>, ToolError> {
-        let (channel, connection) = ssh.open_channel(&target).await?;
+        let TerminalChannel {
+            channel,
+            kind: connection,
+            connection: guard,
+        } = ssh.open_terminal_channel(&target).await?;
         let (read_half, write_half) = channel.split();
         write_half
             .exec(true, SHELL_COMMAND.to_string())
@@ -562,6 +667,7 @@ impl Terminal {
             id,
             label,
             target,
+            connection: guard,
             shared,
             core: Mutex::new(Core {
                 writer: Some(write_half),
@@ -576,6 +682,43 @@ impl Terminal {
             return Err(error);
         }
         Ok(terminal)
+    }
+
+    /// 这个终端所属的连接代次；连接换代后旧终端不再算数。
+    fn epoch(&self) -> u64 {
+        self.connection.epoch()
+    }
+
+    /// 连接层失效时给出的错误：调用方据此决定重连与是否重放。
+    fn lost_error(&self, reason: String) -> ToolError {
+        ToolError::ConnectFailed {
+            target: self.target.key(),
+            message: format!(
+                "终端 {} 所属的 SSH 连接不可用（{reason}）；桥将重连该主机",
+                self.id
+            ),
+        }
+    }
+
+    /// 通道读端结束后确认连接层是否也断了：shell 自己退出时连接仍然可用。
+    async fn confirm_connection_lost(&self) -> bool {
+        if self.connection.is_closed() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + CONNECTION_CLOSE_GRACE;
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let step = deadline
+                .saturating_duration_since(now)
+                .min(std::time::Duration::from_millis(20));
+            tokio::time::sleep(step).await;
+            if self.connection.is_closed() {
+                return true;
+            }
+        }
     }
 
     fn info(&self) -> TerminalInfo {
@@ -637,32 +780,47 @@ impl Terminal {
     }
 
     /// 执行一条命令：同一终端串行，等待自己的哨兵帧或超时。
+    /// 连接在发送前失效归 `NotSent`（可安全重放），发送后失效归 `InFlight`（不可重放）。
     async fn execute(
         &self,
         command: &str,
         timeout: std::time::Duration,
-    ) -> Result<ExecOutcome, ToolError> {
+    ) -> Result<ExecOutcome, ExecError> {
         let started = std::time::Instant::now();
+        if self.connection.is_closed() {
+            return Err(ExecError::NotSent(
+                self.lost_error("连接已被对端关闭".to_string()),
+            ));
+        }
         let mut core = self.core.lock().await;
         let nonce = new_nonce();
+        let (alive, death_reason, running) = {
+            let shared = lock_shared(&self.shared);
+            (
+                shared.alive,
+                shared.death_reason.clone(),
+                shared.state == TerminalState::Running,
+            )
+        };
+        if !alive {
+            let reason = death_reason.unwrap_or_else(|| "远端 shell 已退出".to_string());
+            // 读任务结束可能是 shell 自己退出，也可能是整条连接断开；后者要重连。
+            if self.confirm_connection_lost().await {
+                return Err(ExecError::NotSent(self.lost_error(reason)));
+            }
+            return Err(ExecError::Tool(ToolError::Internal(format!(
+                "终端 {} 不可用：{reason}；请新建终端",
+                self.id
+            ))));
+        }
+        if running {
+            return Err(ExecError::Tool(ToolError::BadInput(format!(
+                "终端 {} 仍在上一条命令中运行；等它结束、关闭该终端，或用 timeout 包住长命令",
+                self.id
+            ))));
+        }
         let (start_out, start_err) = {
             let mut shared = lock_shared(&self.shared);
-            if !shared.alive {
-                let reason = shared
-                    .death_reason
-                    .clone()
-                    .unwrap_or_else(|| "远端 shell 已退出".to_string());
-                return Err(ToolError::Internal(format!(
-                    "终端 {} 不可用：{reason}；请新建终端",
-                    self.id
-                )));
-            }
-            if shared.state == TerminalState::Running {
-                return Err(ToolError::BadInput(format!(
-                    "终端 {} 仍在上一条命令中运行；等它结束、关闭该终端，或用 timeout 包住长命令",
-                    self.id
-                )));
-            }
             shared.state = TerminalState::Running;
             shared.active_nonce = Some(nonce.clone());
             (shared.stdout.next_seq(), shared.stderr.next_seq())
@@ -670,26 +828,47 @@ impl Terminal {
 
         let payload = command_payload(command, &nonce);
         let Some(writer) = core.writer.as_ref() else {
-            return Err(ToolError::Internal(format!(
+            return Err(ExecError::Tool(ToolError::Internal(format!(
                 "终端 {} 的通道已关闭",
                 self.id
-            )));
+            ))));
         };
-        writer
-            .data_bytes(payload)
-            .await
-            .map_err(|error| ToolError::ConnectFailed {
-                target: self.target.key(),
-                message: format!("向终端 {} 写入命令失败：{error}", self.id),
-            })?;
+        if let Err(error) = writer.data_bytes(payload).await {
+            // 写失败说明命令没有进入连接，重连后重放不会造成重复副作用。
+            return Err(ExecError::NotSent(
+                self.lost_error(format!("向终端 {} 写入命令失败：{error}", self.id)),
+            ));
+        }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        let waited = wait_for_frame(&mut core, &nonce, deadline).await?;
-        let shared = lock_shared(&self.shared);
-        let (end_out, end_err) = (shared.stdout.next_seq(), shared.stderr.next_seq());
-        let mut outcome = self.outcome(&shared, start_out, start_err, end_out, end_err, started);
-        outcome.timed_out = matches!(waited, WaitOutcome::TimedOut);
-        Ok(outcome)
+        let waited = wait_for_frame(&mut core, &nonce, deadline)
+            .await
+            .map_err(ExecError::Tool)?;
+        let (mut outcome, alive) = {
+            let shared = lock_shared(&self.shared);
+            let (end_out, end_err) = (shared.stdout.next_seq(), shared.stderr.next_seq());
+            (
+                self.outcome(&shared, start_out, start_err, end_out, end_err, started),
+                shared.alive,
+            )
+        };
+        match waited {
+            WaitOutcome::Frame | WaitOutcome::TimedOut => {
+                outcome.timed_out = matches!(waited, WaitOutcome::TimedOut);
+                Ok(outcome)
+            }
+            WaitOutcome::Closed => {
+                if self.confirm_connection_lost().await {
+                    Err(ExecError::InFlight(self.lost_error(format!(
+                        "终端 {} 的命令发出后连接断开（alive={alive}），结果不可判定",
+                        self.id
+                    ))))
+                } else {
+                    // shell 自己退出而不是连接断开：保持旧语义，结果仍可返回。
+                    Ok(outcome)
+                }
+            }
+        }
     }
 
     fn outcome(
@@ -871,8 +1050,16 @@ impl Terminal {
         }
     }
 
-    /// 启动失败时的收尾：只关通道与读任务，不额外发 `exit`。
+    /// 启动失败或被连接换代淘汰时的收尾：只关通道与读任务，不额外发 `exit`。
+    /// 同时把终端标记为不可用，让可能存在的等待者立刻退出而不是等到自己的超时。
     async fn shutdown(&self) {
+        {
+            let mut shared = lock_shared(&self.shared);
+            shared.alive = false;
+            shared.death_reason = Some("终端已停止".to_string());
+            shared.state = TerminalState::Idle;
+            shared.notify.notify_one();
+        }
         let mut core = self.core.lock().await;
         if let Some(writer) = core.writer.take() {
             let _ = writer.eof().await;

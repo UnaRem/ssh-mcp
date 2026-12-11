@@ -142,29 +142,35 @@ struct SshBridge {
 impl SshBridge {
     #[tool(
         name = "terminal_exec",
-        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。命令在发往远端前会按 shell 结构（; && || |、子 shell、命令替换）拆成原子命令做策略校验：命中内置红线或配置的黑/白名单时返回 policy_denied（带 rule 与命中的原子命令），请求不建连、不建终端、不执行；白名单模式还会校验路径沙箱，黑名单模式不做路径沙箱检查并在结果里写明。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。Keywords: ssh, exec, terminal, host, cwd, timeout, policy"
+        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。命令在发往远端前会按 shell 结构（; && || |、子 shell、命令替换）拆成原子命令做策略校验：命中内置红线或配置的黑/白名单时返回 policy_denied（带 rule 与命中的原子命令），请求不建连、不建终端、不执行；白名单模式还会校验路径沙箱，黑名单模式不做路径沙箱检查并在结果里写明。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。该主机连接被对端关闭（sshd 重启、网络中断、keepalive 超限）时，桥会在同一次调用内按 100/300/900ms 退避重连（最多 4 次尝试、5 秒总预算），并丢弃该主机旧终端：命令尚未发出时在重建的默认终端上重放一次，已经发出则返回 connect_failed 而不重放。重连成功后的本次返回带 environment_reset=true 与 warning（工作目录、导出变量、后台进程已丢失），只出现一次；重连失败返回 connect_failed 并说明已尝试重连。Keywords: ssh, exec, terminal, host, cwd, timeout, policy, reconnect, environment_reset"
     )]
     async fn terminal_exec(
         &self,
         Parameters(params): Parameters<TerminalExecParams>,
     ) -> Result<CallToolResult, CallToolResult> {
-        match self.execute(params).await {
-            Ok(value) => Ok(structured_ok(value)),
-            Err(error) => Err(structured_error(&error)),
+        let host = params.host.clone();
+        let outcome = self.execute(params).await;
+        let notice = self.reset_notice(&host).await;
+        match outcome {
+            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
+            Err(error) => Err(structured_error(&error, notice)),
         }
     }
 
     #[tool(
         name = "terminal",
-        description = "管理一台主机上的终端池。op=create 派生新终端（可带 label 或自定义 terminal id）；op=list 列出活动终端的状态、目录、上次退出码与是否默认；op=close 关闭派生终端，默认终端 main 不可关闭。未知终端返回 unknown_terminal 并附当前活动终端清单。Keywords: ssh, terminal, pool, label, list, close"
+        description = "管理一台主机上的终端池。op=create 派生新终端（可带 label 或自定义 terminal id）；op=list 列出活动终端的状态、目录、上次退出码与是否默认；op=close 关闭派生终端，默认终端 main 不可关闭。未知终端返回 unknown_terminal 并附当前活动终端清单。该主机的 SSH 连接断开并自动重连后，旧终端（含派生终端）一律作废，用旧 id 调用同样返回 unknown_terminal 与当前清单，默认终端 main 按需重建。Keywords: ssh, terminal, pool, label, list, close, reconnect"
     )]
     async fn terminal(
         &self,
         Parameters(params): Parameters<TerminalParams>,
     ) -> Result<CallToolResult, CallToolResult> {
-        match self.manage_terminal(params).await {
-            Ok(value) => Ok(structured_ok(value)),
-            Err(error) => Err(structured_error(&error)),
+        let host = params.host.clone();
+        let outcome = self.manage_terminal(params).await;
+        let notice = self.reset_notice(&host).await;
+        match outcome {
+            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
+            Err(error) => Err(structured_error(&error, notice)),
         }
     }
 
@@ -176,9 +182,12 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TerminalScreenParams>,
     ) -> Result<CallToolResult, CallToolResult> {
-        match self.read_screen(params).await {
-            Ok(value) => Ok(structured_ok(value)),
-            Err(error) => Err(structured_error(&error)),
+        let host = params.host.clone();
+        let outcome = self.read_screen(params).await;
+        let notice = self.reset_notice(&host).await;
+        match outcome {
+            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
+            Err(error) => Err(structured_error(&error, notice)),
         }
     }
 
@@ -190,9 +199,15 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TransferParams>,
     ) -> Result<CallToolResult, CallToolResult> {
-        match self.transfer_entries(params).await {
-            Ok(value) => Ok(structured_ok(value)),
-            Err(error) => Err(structured_error(&error)),
+        let host = params.host().map(str::to_string);
+        let outcome = self.transfer_entries(params).await;
+        let notice = match host {
+            Some(host) => self.reset_notice(&host).await,
+            None => None,
+        };
+        match outcome {
+            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
+            Err(error) => Err(structured_error(&error, notice)),
         }
     }
 
@@ -204,9 +219,12 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TerminalWaitParams>,
     ) -> Result<CallToolResult, CallToolResult> {
-        match self.wait_for(params).await {
-            Ok(value) => Ok(structured_ok(value)),
-            Err(error) => Err(structured_error(&error)),
+        let host = params.host.clone();
+        let outcome = self.wait_for(params).await;
+        let notice = self.reset_notice(&host).await;
+        match outcome {
+            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
+            Err(error) => Err(structured_error(&error, notice)),
         }
     }
 }
@@ -331,7 +349,7 @@ impl SshBridge {
                         "op=list 不接受 label 或 terminal；列出全部终端".to_string(),
                     ));
                 }
-                let listing = self.terminals.list(&target).await;
+                let listing = self.terminals.list(&target).await?;
                 Ok(json!({
                     "ok": true,
                     "host": listing.host,
@@ -531,6 +549,13 @@ impl SshBridge {
         ];
         crate::transfer::execute(&self.ssh, &target, policy, &candidates, request.entries).await
     }
+
+    /// 取该主机待派发的「环境已重置」提醒。必须在工具逻辑执行之后调用：
+    /// 本次调用触发重连时，提醒随本次返回派发，随后清除。
+    async fn reset_notice(&self, host: &str) -> Option<String> {
+        let target = self.config.resolve(host).ok()?;
+        self.ssh.take_reset_notice(&target).await
+    }
 }
 
 /// 放行时随结果返回的生效策略说明。黑名单模式明确标注「未校验路径沙箱」，
@@ -572,7 +597,7 @@ fn terminal_created(info: &TerminalInfo, host: &str) -> Value {
 
 #[tool_handler(
     name = "ssh-bridge",
-    instructions = "在 ~/.ssh/config 的主机上维护常驻终端、执行命令，并经独立 SFTP 通道批量传输文件；命令失败、超时、截断与单条传输失败都以结果字段表达。"
+    instructions = "在 ~/.ssh/config 的主机上维护常驻终端、执行命令，并经独立 SFTP 通道批量传输文件；命令失败、超时、截断与单条传输失败都以结果字段表达。连接断开时桥按指数退避自动重连该主机并重建默认终端，重连成功后的下一次返回带 environment_reset=true 与 warning，提示工作目录、导出变量与后台进程已丢失。"
 )]
 impl ServerHandler for SshBridge {}
 
@@ -580,8 +605,18 @@ fn structured_ok(value: Value) -> CallToolResult {
     CallToolResult::structured(value)
 }
 
-fn structured_error(error: &ToolError) -> CallToolResult {
-    CallToolResult::structured_error(error.payload())
+/// 工具错误的返回体；该主机有待派发的重置提醒时一并带上，提醒随本次返回清除。
+fn structured_error(error: &ToolError, notice: Option<String>) -> CallToolResult {
+    CallToolResult::structured_error(attach_notice(error.payload(), notice))
+}
+
+/// 只有在「刚重连成功、还没提醒过」时才给结果加上两个字段。
+fn attach_notice(mut payload: Value, notice: Option<String>) -> Value {
+    if let (Some(notice), Some(object)) = (notice, payload.as_object_mut()) {
+        object.insert("environment_reset".to_string(), json!(true));
+        object.insert("warning".to_string(), json!(notice));
+    }
+    payload
 }
 
 /// 以 stdio 启动 MCP 服务，直到客户端关闭连接。

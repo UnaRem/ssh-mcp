@@ -2,17 +2,21 @@
 //!
 //! 所有 russh 细节都收在本模块：上层只要求「按目标打开一条 channel」，拿到后自己决定
 //! 在那条通道上跑命令还是跑常驻 shell。连接按 `user@host:port` 复用。
+//!
+//! 复用连接随时可能被对端关掉（sshd 重启、网络中断、keepalive 超限）。本模块为每台
+//! 主机维护一个独立的状态机：连接不可用时只丢弃该主机的连接，按指数退避重连，成功后
+//! 换代并留下一次性的「环境已重置」提醒。其它主机的连接与提醒互不影响。
 
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use russh::Channel;
 use russh::client::{self, Handle, Msg};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
-use russh::{Channel, Disconnect};
 use tokio::sync::Mutex;
 
 use crate::config::Target;
@@ -20,11 +24,12 @@ use crate::credentials::{CredentialsFile, SudoCredentials};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, Verdict, host_label, verify_or_record};
 
-/// 这次调用是新建连接还是复用了池里的连接。
+/// 这次调用是新建连接、复用池里的连接，还是断线后刚重连出来的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionKind {
     New,
     Reused,
+    Reconnected,
 }
 
 impl ConnectionKind {
@@ -32,9 +37,21 @@ impl ConnectionKind {
         match self {
             Self::New => "new",
             Self::Reused => "reused",
+            Self::Reconnected => "reconnected",
         }
     }
 }
+
+/// 断线重连的退避节奏：首试立刻进行，之后依次等 100ms、300ms、900ms。
+const RECONNECT_BACKOFF: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_millis(900),
+];
+/// 一次重连最多尝试的次数：首试 + 三次退避重试。
+const RECONNECT_MAX_ATTEMPTS: usize = RECONNECT_BACKOFF.len() + 1;
+/// 整次重连（全部尝试与退避）的时间预算；用尽即判失败，不静默拖到调用超时。
+const RECONNECT_BUDGET: Duration = Duration::from_secs(5);
 
 /// 客户端回调错误。host key 冲突需要原样带回调用方。
 #[derive(Debug)]
@@ -106,10 +123,60 @@ impl client::Handler for BridgeClient {
     }
 }
 
+/// 一条连接的只读凭证。终端持有它判断自己所属的连接是否还活着，
+/// 也用它确认连接代次，避免把上一代的失效误判成新连接的故障。
+#[derive(Clone)]
+pub struct ConnectionGuard {
+    handle: Arc<Handle<BridgeClient>>,
+    epoch: u64,
+}
+
+impl ConnectionGuard {
+    /// 连接任务是否已经结束（对端关闭、keepalive 超限或主动断开）。
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
+    }
+
+    /// 连接代次：每次成功建连（含重连）递增。
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    async fn open_session(&self) -> Result<Channel<Msg>, russh::Error> {
+        self.handle.channel_open_session().await
+    }
+}
+
+/// 终端建连结果：一条新通道、连接种类，以及判断连接健康的凭证。
+pub struct TerminalChannel {
+    pub channel: Channel<Msg>,
+    pub kind: ConnectionKind,
+    pub connection: ConnectionGuard,
+}
+
+/// 一台主机的连接状态；不同主机各持一份，互不影响。
+struct ConnectionSlot {
+    /// 串行化该主机的建连与重连，避免并发调用各自重连一次。
+    reconnect: Mutex<()>,
+    state: Mutex<SlotState>,
+}
+
+struct SlotState {
+    handle: Option<Arc<Handle<BridgeClient>>>,
+    /// 成功建连的次数；每次成功建连（含重连）加一。
+    epoch: u64,
+    /// 是否成功建连过：用来区分「首次建连」与「断线重连」。
+    established: bool,
+    /// 重连成功后待派发的「环境已重置」提醒。
+    reset_pending: bool,
+    /// 最近一次断线原因；重连成功后清空。
+    last_failure: Option<String>,
+}
+
 /// 按 `user@host:port` 复用连接。
 #[derive(Clone)]
 pub struct SshPool {
-    connections: Arc<Mutex<HashMap<String, Arc<Handle<BridgeClient>>>>>,
+    slots: Arc<Mutex<HashMap<String, Arc<ConnectionSlot>>>>,
     known_hosts_path: PathBuf,
     host_key_policy: HostKeyPolicy,
     /// 本地凭据在启动时读取一次；读取失败保存错误，等真正需要口令时再报
@@ -128,7 +195,7 @@ impl SshPool {
             }
         };
         Self {
-            connections: Arc::new(Mutex::new(HashMap::new())),
+            slots: Arc::new(Mutex::new(HashMap::new())),
             known_hosts_path,
             host_key_policy,
             credentials: Arc::new(credentials),
@@ -147,67 +214,247 @@ impl SshPool {
         Ok(credentials.sudo(&candidates))
     }
 
-    /// 在目标主机上打开一条新的 session 通道，并报告连接是新建还是复用。
+    /// 在目标主机上打开一条新的 session 通道，并报告连接是新建、复用还是重连。
     ///
-    /// 复用连接可能已经被对端关闭：只对「通道都没开起来」这种情况重连一次。
+    /// 通道都开不起来说明这条连接已不可用：标记这一代失效并在预算内重连一次。
     pub async fn open_channel(
         &self,
         target: &Target,
     ) -> Result<(Channel<Msg>, ConnectionKind), ToolError> {
-        let (handle, connection) = self.acquire(target).await?;
-        match handle.channel_open_session().await {
-            Ok(channel) => Ok((channel, connection)),
-            Err(_) if connection == ConnectionKind::Reused => {
-                self.forget(target).await;
-                let (handle, _) = self.acquire(target).await?;
-                let channel = handle.channel_open_session().await.map_err(|error| {
-                    ToolError::ConnectFailed {
-                        target: target.key(),
-                        message: format!("打开 SSH 通道失败：{error}"),
-                    }
-                })?;
-                Ok((channel, ConnectionKind::New))
+        let (connection, kind) = self.acquire(target).await?;
+        match connection.open_session().await {
+            Ok(channel) => Ok((channel, kind)),
+            Err(error) => {
+                self.mark_broken(
+                    target,
+                    format!("打开 SSH 通道失败：{error}"),
+                    connection.epoch(),
+                )
+                .await;
+                let (connection, _) = self.acquire(target).await?;
+                let channel =
+                    connection
+                        .open_session()
+                        .await
+                        .map_err(|error| ToolError::ConnectFailed {
+                            target: target.key(),
+                            message: format!("重连后打开 SSH 通道仍失败：{error}"),
+                        })?;
+                Ok((channel, ConnectionKind::Reconnected))
             }
-            Err(error) => Err(ToolError::ConnectFailed {
-                target: target.key(),
-                message: format!("打开 SSH 通道失败：{error}"),
-            }),
         }
     }
 
-    async fn forget(&self, target: &Target) {
-        let mut connections = self.connections.lock().await;
-        connections.remove(&target.key());
+    /// 打开一条供常驻终端使用的通道，并把连接凭证交给调用方做后续健康判断。
+    pub async fn open_terminal_channel(
+        &self,
+        target: &Target,
+    ) -> Result<TerminalChannel, ToolError> {
+        let (connection, kind) = self.acquire(target).await?;
+        match connection.open_session().await {
+            Ok(channel) => Ok(TerminalChannel {
+                channel,
+                kind,
+                connection,
+            }),
+            Err(error) => {
+                self.mark_broken(
+                    target,
+                    format!("打开终端通道失败：{error}"),
+                    connection.epoch(),
+                )
+                .await;
+                let (connection, _) = self.acquire(target).await?;
+                let channel =
+                    connection
+                        .open_session()
+                        .await
+                        .map_err(|error| ToolError::ConnectFailed {
+                            target: target.key(),
+                            message: format!("重连后打开终端通道仍失败：{error}"),
+                        })?;
+                Ok(TerminalChannel {
+                    channel,
+                    kind: ConnectionKind::Reconnected,
+                    connection,
+                })
+            }
+        }
+    }
+
+    /// 该主机是否已断线：曾经连上过，而现在连接已被关闭或已被标记失效。
+    pub(crate) async fn connection_lost(&self, target: &Target) -> bool {
+        let Some(slot) = self.existing_slot(target).await else {
+            return false;
+        };
+        let state = slot.state.lock().await;
+        if !state.established {
+            return false;
+        }
+        state
+            .handle
+            .as_ref()
+            .map(|handle| handle.is_closed())
+            .unwrap_or(true)
+    }
+
+    /// 当前连接代次；从未建连时返回 `None`。
+    pub(crate) async fn current_epoch(&self, target: &Target) -> Option<u64> {
+        let slot = self.existing_slot(target).await?;
+        let epoch = slot.state.lock().await.epoch;
+        Some(epoch)
+    }
+
+    /// 标记某一代连接不可用。代次不匹配说明别的调用已经重连过，什么也不做，
+    /// 以免把刚建立的新连接误杀。
+    pub(crate) async fn mark_broken(&self, target: &Target, reason: String, epoch: u64) {
+        let slot = self.slot(target).await;
+        let mut state = slot.state.lock().await;
+        if state.epoch != epoch {
+            return;
+        }
+        state.handle = None;
+        state.last_failure = Some(reason);
+    }
+
+    /// 取走「环境已重置」提醒：同一台主机只派发一次。
+    pub(crate) async fn take_reset_notice(&self, target: &Target) -> Option<String> {
+        let slot = self.existing_slot(target).await?;
+        let mut state = slot.state.lock().await;
+        if !state.reset_pending {
+            return None;
+        }
+        state.reset_pending = false;
+        Some(reset_warning(target))
+    }
+
+    /// 返回该主机当前可用的连接；断过线时在预算内重连，首次连接则直接建连。
+    pub(crate) async fn ensure_connected(
+        &self,
+        target: &Target,
+    ) -> Result<ConnectionGuard, ToolError> {
+        self.acquire(target).await.map(|(guard, _)| guard)
     }
 
     async fn acquire(
         &self,
         target: &Target,
-    ) -> Result<(Arc<Handle<BridgeClient>>, ConnectionKind), ToolError> {
-        let key = target.key();
-        {
-            let connections = self.connections.lock().await;
-            if let Some(handle) = connections.get(&key)
-                && !handle.is_closed()
-            {
-                return Ok((handle.clone(), ConnectionKind::Reused));
+    ) -> Result<(ConnectionGuard, ConnectionKind), ToolError> {
+        let slot = self.slot(target).await;
+        if let Some(guard) = self.healthy(&slot).await {
+            return Ok((guard, ConnectionKind::Reused));
+        }
+        let _serialized = slot.reconnect.lock().await;
+        // 等锁期间别的调用可能已经完成重连：拿到锁后重新看一次。
+        if let Some(guard) = self.healthy(&slot).await {
+            return Ok((guard, ConnectionKind::Reused));
+        }
+        let established = slot.state.lock().await.established;
+        if established {
+            let guard = self.reconnect(target, &slot).await?;
+            Ok((guard, ConnectionKind::Reconnected))
+        } else {
+            let guard = self.first_connect(target, &slot).await?;
+            Ok((guard, ConnectionKind::New))
+        }
+    }
+
+    /// 池里有这一代仍然可用的连接时才返回；已被对端关闭的连接顺手标记断线。
+    async fn healthy(&self, slot: &Arc<ConnectionSlot>) -> Option<ConnectionGuard> {
+        let mut state = slot.state.lock().await;
+        let handle = state.handle.as_ref()?;
+        if handle.is_closed() {
+            state.handle = None;
+            state
+                .last_failure
+                .get_or_insert_with(|| "连接已被对端关闭".to_string());
+            return None;
+        }
+        Some(ConnectionGuard {
+            handle: handle.clone(),
+            epoch: state.epoch,
+        })
+    }
+
+    async fn first_connect(
+        &self,
+        target: &Target,
+        slot: &Arc<ConnectionSlot>,
+    ) -> Result<ConnectionGuard, ToolError> {
+        let handle = Arc::new(self.connect(target).await?);
+        let mut state = slot.state.lock().await;
+        state.epoch += 1;
+        state.established = true;
+        state.handle = Some(handle.clone());
+        Ok(ConnectionGuard {
+            handle,
+            epoch: state.epoch,
+        })
+    }
+
+    /// 断线重连：立刻试一次，随后按 100/300/900ms 退避，最多 4 次尝试，
+    /// 整体不超过 5 秒。成功时换代、清掉断线原因并置「待提醒」。
+    async fn reconnect(
+        &self,
+        target: &Target,
+        slot: &Arc<ConnectionSlot>,
+    ) -> Result<ConnectionGuard, ToolError> {
+        let reason = slot
+            .state
+            .lock()
+            .await
+            .last_failure
+            .clone()
+            .unwrap_or_else(|| "连接不可用".to_string());
+        let started = Instant::now();
+        let mut attempts = 0usize;
+        let mut last_error = String::new();
+
+        loop {
+            if attempts > 0 {
+                let backoff = RECONNECT_BACKOFF[(attempts - 1).min(RECONNECT_BACKOFF.len() - 1)];
+                let remaining = RECONNECT_BUDGET.saturating_sub(started.elapsed());
+                if backoff >= remaining {
+                    break;
+                }
+                tokio::time::sleep(backoff).await;
+            }
+            let remaining = RECONNECT_BUDGET.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            attempts += 1;
+            match tokio::time::timeout(remaining, self.connect(target)).await {
+                Ok(Ok(handle)) => {
+                    let handle = Arc::new(handle);
+                    let mut state = slot.state.lock().await;
+                    state.epoch += 1;
+                    state.established = true;
+                    state.reset_pending = true;
+                    state.last_failure = None;
+                    state.handle = Some(handle.clone());
+                    return Ok(ConnectionGuard {
+                        handle,
+                        epoch: state.epoch,
+                    });
+                }
+                Ok(Err(error @ ToolError::ConnectFailed { .. }))
+                | Ok(Err(error @ ToolError::Internal(_))) => last_error = error.to_string(),
+                // 认证与 host key 问题重试多少次都一样，原样上报。
+                Ok(Err(error)) => return Err(error),
+                Err(_) => last_error = "单次重连超出剩余时间预算".to_string(),
+            }
+            if attempts >= RECONNECT_MAX_ATTEMPTS {
+                break;
             }
         }
 
-        let handle = Arc::new(self.connect(target).await?);
-        let mut connections = self.connections.lock().await;
-        if let Some(existing) = connections.get(&key).cloned()
-            && !existing.is_closed()
-        {
-            // 两次并发调用同时建连：保留先入池的那条，丢弃刚建好的。
-            drop(connections);
-            let _ = handle
-                .disconnect(Disconnect::ByApplication, "", "zh-CN")
-                .await;
-            return Ok((existing, ConnectionKind::Reused));
-        }
-        connections.insert(key, handle.clone());
-        Ok((handle, ConnectionKind::New))
+        Err(ToolError::ConnectFailed {
+            target: target.key(),
+            message: format!(
+                "连接已断开（{reason}）；已尝试重连 {attempts} 次（退避 100/300/900ms，总预算 5 秒）仍失败：{last_error}"
+            ),
+        })
     }
 
     async fn connect(&self, target: &Target) -> Result<Handle<BridgeClient>, ToolError> {
@@ -331,4 +578,38 @@ impl SshPool {
             message,
         })
     }
+
+    async fn existing_slot(&self, target: &Target) -> Option<Arc<ConnectionSlot>> {
+        self.slots.lock().await.get(&target.key()).cloned()
+    }
+
+    async fn slot(&self, target: &Target) -> Arc<ConnectionSlot> {
+        let key = target.key();
+        let mut slots = self.slots.lock().await;
+        if let Some(slot) = slots.get(&key) {
+            return slot.clone();
+        }
+        let slot = Arc::new(ConnectionSlot {
+            reconnect: Mutex::new(()),
+            state: Mutex::new(SlotState {
+                handle: None,
+                epoch: 0,
+                established: false,
+                reset_pending: false,
+                last_failure: None,
+            }),
+        });
+        slots.insert(key, slot.clone());
+        slot
+    }
+}
+
+/// 重连成功后给模型的高优先级警告：明确列出已丢失的东西。
+pub(crate) fn reset_warning(target: &Target) -> String {
+    format!(
+        "⚠ 环境已重置：主机 {} 的 SSH 连接中断后已自动重连。该主机的旧终端已全部失效，\
+默认终端 main 会按需重建；工作目录、导出的环境变量、后台进程与正在运行的命令都已丢失。\
+不要假设之前的 cd、export、nohup 或后台任务仍然有效，需要时请重新设置。",
+        target.key()
+    )
 }

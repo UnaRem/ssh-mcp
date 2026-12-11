@@ -98,10 +98,10 @@ impl Mcp {
         ));
         std::fs::create_dir_all(&work_dir).expect("创建测试临时目录");
         let known_hosts = work_dir.join("ssh_bridge_known_hosts");
-        let ssh_config = work_dir.join("ssh_config_missing");
         if let Some(entry) = known_hosts_entry {
             std::fs::write(&known_hosts, entry).expect("预置 known_hosts");
         }
+        let ssh_config = work_dir.join("ssh_config_missing");
         let policy_config_path = work_dir.join("policy.toml");
         let policy_config_path = match policy_config {
             Some(content) => {
@@ -2708,4 +2708,342 @@ fn transfer_size_limits_report_actual_bytes() {
     );
 
     let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+/// 在靶机（WSL 里的 systemd 服务）上执行一条 sshd 控制命令。
+/// 断线重连用例必须制造真实的连接中断，所以命令失败直接 panic，不静默跳过。
+fn sshd_control(script: &str) {
+    let status = Command::new("wsl")
+        .args([
+            "-d",
+            "Ubuntu-24.04",
+            "-u",
+            "root",
+            "--",
+            "bash",
+            "-lc",
+            script,
+        ])
+        .status()
+        .unwrap_or_else(|error| panic!("调用 wsl 控制靶机 sshd 失败：{error}"));
+    assert!(status.success(), "wsl 命令失败：{script}");
+}
+
+/// 等靶机端口重新可连；sshd 重启不是瞬时完成的。
+fn wait_for_sshd(host: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if std::net::TcpStream::connect(host).is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "靶机 sshd 未在 30 秒内恢复监听：{host}"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// 断开靶机 ssh.service 上所有已建立的 SSH 会话。Ubuntu 的 `ssh.service` 是
+/// KillMode=process：只重启监听进程不会杀掉既有会话。每个会话的 privsep 监视进程
+/// 是监听进程的直接子进程，按父进程精确清理，不会误伤另一个 sshd 实例。
+fn drop_sshd_sessions() {
+    sshd_control("pkill -P $(systemctl show -p MainPID --value ssh) sshd || true");
+}
+
+fn stop_sshd() {
+    drop_sshd_sessions();
+    sshd_control("systemctl stop ssh");
+}
+
+fn start_sshd(host: &str) {
+    sshd_control("systemctl start ssh");
+    wait_for_sshd(host);
+}
+
+/// 重启靶机 sshd：既有连接全部断开，但服务很快恢复监听。
+fn restart_sshd(host: &str) {
+    drop_sshd_sessions();
+    sshd_control("systemctl restart ssh");
+    wait_for_sshd(host);
+    // 让桥进程里的连接任务先把旧 TCP 断掉；模型的下一次调用也有这段自然延迟。
+    thread::sleep(Duration::from_millis(200));
+}
+
+/// 无论用例断言是否失败，离开作用域时都把靶机 sshd 拉起来，避免污染后续用例。
+struct RestoreSshd {
+    host: String,
+}
+
+impl Drop for RestoreSshd {
+    fn drop(&mut self) {
+        let _ = Command::new("wsl")
+            .args([
+                "-d",
+                "Ubuntu-24.04",
+                "-u",
+                "root",
+                "--",
+                "bash",
+                "-lc",
+                "systemctl start ssh",
+            ])
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect(&self.host).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// 读回登录目录：重连后默认终端的 pwd 必须回到这里，证明不是旧会话。
+fn login_dir(mcp: &mut Mcp, host: &str) -> String {
+    let result = mcp.exec(host, "printf '%s\\n' \"$HOME\"", None);
+    assert_not_error(&result);
+    let home = stdout_of(&result).trim().to_string();
+    assert!(!home.is_empty(), "登录目录不应为空：{result}");
+    home
+}
+
+#[test]
+fn sshd_restart_reconnects_and_reports_environment_reset_once() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let home = login_dir(&mut mcp, &host);
+
+    assert_not_error(&mcp.exec(&host, "cd /tmp", None));
+    assert_not_error(&mcp.exec(&host, "export BRIDGE_RESET_MARK=before", None));
+    let derived = created_id(&mcp.manage(&host, "create", None, None));
+    assert_not_error(&mcp.exec_on(&host, Some(&derived), "cd /", None));
+    assert_eq!(stdout_of(&mcp.exec(&host, "pwd", None)), "/tmp\n");
+
+    restart_sshd(&target.host);
+
+    // 模型的下一次调用：无需额外指令，桥自己重连并重建默认终端。
+    let after = mcp.exec(
+        &host,
+        "pwd; printf '%s\\n' \"${BRIDGE_RESET_MARK:-missing}\"",
+        None,
+    );
+    assert_ok(&after);
+    let payload = structured(&after);
+    assert_eq!(
+        payload.get("environment_reset"),
+        Some(&json!(true)),
+        "重连后的本次返回必须标记环境重置：{payload}"
+    );
+    let warning = payload
+        .get("warning")
+        .and_then(Value::as_str)
+        .expect("重连后应带高优先级警告文本");
+    for needle in ["工作目录", "环境变量", "后台进程"] {
+        assert!(
+            warning.contains(needle),
+            "警告文本应列出丢失的 {needle}：{warning}"
+        );
+    }
+    assert_eq!(
+        payload.get("terminal").and_then(Value::as_str),
+        Some("main"),
+        "重放落在默认终端：{payload}"
+    );
+    assert_eq!(
+        stdout_of(&after),
+        format!("{home}\nmissing\n"),
+        "重连后必须是新会话：目录回到登录目录、导出变量已丢失"
+    );
+
+    // 旧终端 id 在重连后作废，并附当前终端清单。
+    let stale = mcp.exec_on(&host, Some(&derived), "pwd", None);
+    assert!(is_error(&stale), "旧终端 id 应失效：{stale}");
+    assert_eq!(
+        structured(&stale).get("code").and_then(Value::as_str),
+        Some("unknown_terminal")
+    );
+    let terminals = structured(&stale)
+        .get("terminals")
+        .and_then(Value::as_array)
+        .expect("未知终端应附当前清单");
+    assert!(
+        terminals
+            .iter()
+            .any(|terminal| terminal.get("terminal").and_then(Value::as_str) == Some("main")),
+        "清单里应有重建后的默认终端：{terminals:?}"
+    );
+
+    // 紧接着的第二次调用不再带警告。
+    let second = mcp.exec(&host, "true", None);
+    assert_ok(&second);
+    assert!(
+        structured(&second).get("environment_reset").is_none(),
+        "提醒只派发一次：{second}"
+    );
+    assert!(structured(&second).get("warning").is_none());
+}
+
+/// 另一台主机的独立 sshd：不随靶机服务重启，用来验证「重连只影响该 host」。
+/// 靶机的 ssh.service 监听 2222；这里在 2223 上另起一个实例。
+const SECOND_SSHD: &str = "127.0.0.1:2223";
+const SECOND_SSHD_PID: &str = "/run/sshd-bridge-test-2223.pid";
+
+fn start_second_sshd() -> SecondSshd {
+    let _ = Command::new("wsl")
+        .args([
+            "-d",
+            "Ubuntu-24.04",
+            "-u",
+            "root",
+            "--",
+            "bash",
+            "-lc",
+            &format!("kill $(cat {SECOND_SSHD_PID} 2>/dev/null) 2>/dev/null || true"),
+        ])
+        .status();
+    sshd_control(&format!(
+        "mkdir -p /run/sshd; /usr/sbin/sshd -p 2223 -o PidFile={SECOND_SSHD_PID}"
+    ));
+    wait_for_sshd(SECOND_SSHD);
+    SecondSshd
+}
+
+/// 用例结束时务必停掉额外的 sshd，避免残留进程占用端口。
+struct SecondSshd;
+
+impl Drop for SecondSshd {
+    fn drop(&mut self) {
+        let _ = Command::new("wsl")
+            .args([
+                "-d",
+                "Ubuntu-24.04",
+                "-u",
+                "root",
+                "--",
+                "bash",
+                "-lc",
+                &format!(
+                    "kill $(cat {SECOND_SSHD_PID} 2>/dev/null) 2>/dev/null || true; rm -f {SECOND_SSHD_PID}"
+                ),
+            ])
+            .status();
+    }
+}
+
+#[test]
+fn reconnect_of_one_host_leaves_another_host_untouched() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let _second_sshd = start_second_sshd();
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let first = target.spec();
+    let second = format!("{}@{SECOND_SSHD}", target.user);
+    let first_home = login_dir(&mut mcp, &first);
+    let second_home = login_dir(&mut mcp, &second);
+
+    assert_not_error(&mcp.exec(&first, "cd /tmp; export FIRST_MARK=before", None));
+    assert_not_error(&mcp.exec(&second, "cd /; export SECOND_MARK=kept", None));
+
+    // 只重启 2222 上的 sshd：第一台主机的连接断掉，第二台主机的实例不受影响。
+    restart_sshd(&target.host);
+
+    let reconnected = mcp.exec(
+        &first,
+        "pwd; printf '%s\\n' \"${FIRST_MARK:-missing}\"",
+        None,
+    );
+    assert_ok(&reconnected);
+    assert_eq!(
+        structured(&reconnected).get("environment_reset"),
+        Some(&json!(true)),
+        "第一台主机应自动重连并提醒：{reconnected}"
+    );
+    assert_eq!(
+        stdout_of(&reconnected),
+        format!("{first_home}\nmissing\n"),
+        "第一台主机重连后是新会话"
+    );
+
+    // 第二台主机：会话、目录与导出变量都还在，也不该收到别人的重置提醒。
+    let untouched = mcp.exec(
+        &second,
+        "pwd; printf '%s\\n' \"${SECOND_MARK:-missing}\"",
+        None,
+    );
+    assert_ok(&untouched);
+    assert!(
+        structured(&untouched).get("environment_reset").is_none(),
+        "另一台主机不应被牵连：{untouched}"
+    );
+    assert_eq!(
+        stdout_of(&untouched),
+        "/\nkept\n",
+        "另一台主机的会话与导出变量必须原样保留"
+    );
+    assert_eq!(
+        structured(&untouched).get("pwd").and_then(Value::as_str),
+        Some("/")
+    );
+    assert_ne!(second_home, "/", "第二台主机的登录目录不应是 /");
+
+    // 第一台主机只提醒一次，重连后继续可用。
+    let first_again = mcp.exec(&first, "true", None);
+    assert_ok(&first_again);
+    assert!(
+        structured(&first_again).get("environment_reset").is_none(),
+        "第一台主机只提醒一次：{first_again}"
+    );
+}
+
+#[test]
+fn reconnect_failure_reports_connect_failed_and_recovers_after_restart() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let home = login_dir(&mut mcp, &host);
+    assert_not_error(&mcp.exec(&host, "cd /tmp", None));
+
+    let _restore = RestoreSshd {
+        host: target.host.clone(),
+    };
+    stop_sshd();
+    thread::sleep(Duration::from_millis(300));
+
+    let failed = mcp.exec(&host, "true", None);
+    assert!(is_error(&failed), "sshd 停掉后应是工具错误：{failed}");
+    let payload = structured(&failed);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("connect_failed"),
+        "重连失败应返回 connect_failed：{payload}"
+    );
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .expect("错误应带文案");
+    assert!(
+        message.contains("重连"),
+        "错误文案应说明已尝试重连：{message}"
+    );
+
+    // 靶机恢复后，下一次调用自动重连并带一次性提醒。
+    start_sshd(&target.host);
+    let recovered = mcp.exec(&host, "pwd", None);
+    assert_ok(&recovered);
+    assert_eq!(
+        structured(&recovered).get("environment_reset"),
+        Some(&json!(true)),
+        "恢复后应重连并提醒：{recovered}"
+    );
+    assert_eq!(stdout_of(&recovered), format!("{home}\n"));
 }
