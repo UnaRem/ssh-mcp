@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -92,12 +92,21 @@ impl Mcp {
         known_hosts_entry: Option<&str>,
         policy_config: Option<&str>,
     ) -> Self {
-        Self::start_full(password, known_hosts_entry, policy_config, None)
+        Self::start_full(password, known_hosts_entry, policy_config, None, None)
     }
 
     /// 用自定义审计路径启动（验证写失败不阻断调用）。
     fn start_with_audit(password: &str, audit_path: PathBuf) -> Self {
-        Self::start_full(password, None, None, Some(audit_path))
+        Self::start_full(password, None, None, Some(audit_path), None)
+    }
+
+    /// 用自定义策略配置启动，并把回看落盘目录注入临时目录。
+    fn start_with_scrollback(
+        password: &str,
+        policy_config: Option<&str>,
+        spill_dir: PathBuf,
+    ) -> Self {
+        Self::start_full(password, None, policy_config, None, Some(spill_dir))
     }
 
     /// 审计文件固定落在工作目录里，避免用例写到用户 home。
@@ -110,6 +119,7 @@ impl Mcp {
         known_hosts_entry: Option<&str>,
         policy_config: Option<&str>,
         audit_path: Option<PathBuf>,
+        spill_dir: Option<PathBuf>,
     ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
@@ -139,6 +149,9 @@ impl Mcp {
             if key.to_string_lossy().starts_with("SSH_BRIDGE_PASSWORD_") {
                 command.env_remove(key);
             }
+        }
+        if let Some(spill_dir) = spill_dir {
+            command.env("SSH_BRIDGE_SCROLLBACK_DIR", spill_dir);
         }
         command
             .env("SSH_BRIDGE_PASSWORD", password)
@@ -1416,6 +1429,207 @@ fn screen_tail_honours_lines_limit() {
     assert_eq!(payload.get("line_count"), Some(&json!(2)));
     assert_eq!(payload.get("cursor"), Some(&json!(3)));
     assert_eq!(payload.get("total_lines"), Some(&json!(3)));
+}
+
+/// 找到落盘目录里某个终端的某个流文件，并按 `<seq>\t<text>` 解析成记录。
+fn spill_records(dir: &Path, terminal: &str, stream: &str) -> Vec<(u64, String)> {
+    let suffix = format!("__{terminal}__{stream}.log");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap_or_else(|error| panic!("读取落盘目录 {} 失败：{error}", dir.display()))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+        })
+        .collect();
+    files.sort();
+    assert_eq!(
+        files.len(),
+        1,
+        "每个终端的每个流应恰好一个落盘文件：{files:?}"
+    );
+    let content = std::fs::read_to_string(&files[0]).expect("落盘文件应可读");
+    content
+        .lines()
+        .map(|line| {
+            let (seq, text) = line
+                .split_once('\t')
+                .unwrap_or_else(|| panic!("落盘行缺少 seq 前缀：{line:?}"));
+            (seq.parse::<u64>().expect("seq 应是整数"), text.to_string())
+        })
+        .collect()
+}
+
+fn assert_contiguous(records: &[(u64, String)], expected_start: u64) {
+    for (index, (seq, _)) in records.iter().enumerate() {
+        assert_eq!(
+            *seq,
+            expected_start + index as u64,
+            "落盘 seq 必须连续递增，位置 {index}"
+        );
+    }
+}
+
+#[test]
+fn scrollback_spills_beyond_memory_limit_without_losing_lines() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let spill_dir = std::env::temp_dir().join(format!(
+        "ssh-bridge-scrollback-big-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut mcp = Mcp::start_with_scrollback(&target.password, None, spill_dir.clone());
+    mcp.initialize();
+    let host = target.spec();
+
+    let executed = mcp.exec(&host, "seq 1 15000", None);
+    assert_not_error(&executed);
+    assert_eq!(
+        structured(&executed).get("spill_write_failures"),
+        Some(&json!(0)),
+        "正常情况下不应有落盘失败：{}",
+        structured(&executed)
+    );
+
+    let screen = mcp.screen(&host, None, None, Some(100));
+    let payload = structured(&screen);
+    assert_eq!(payload.get("total_lines"), Some(&json!(15000)));
+    assert_eq!(payload.get("cursor"), Some(&json!(15000)));
+    assert_eq!(payload.get("line_count"), Some(&json!(100)));
+    assert!(
+        screen_text(&screen).ends_with("15000\n"),
+        "最新行必须在屏幕里：{}",
+        screen_text(&screen)
+    );
+
+    let spilled = spill_records(&spill_dir, "main", "stdout");
+    assert_eq!(spilled.len(), 5000, "15000 - 10000 行应落盘");
+    assert_contiguous(&spilled, 0);
+    assert_eq!(spilled.first().map(|(_, text)| text.as_str()), Some("1"));
+    assert_eq!(spilled.last().map(|(_, text)| text.as_str()), Some("5000"));
+
+    let executed = mcp.exec(&host, "seq 15001 16000", None);
+    assert_not_error(&executed);
+    let screen = mcp.screen(&host, None, None, Some(100));
+    assert_eq!(
+        structured(&screen).get("total_lines"),
+        Some(&json!(16000)),
+        "总行数按已产生行计，不受落盘影响"
+    );
+    assert!(screen_text(&screen).ends_with("16000\n"));
+
+    let spilled = spill_records(&spill_dir, "main", "stdout");
+    assert_eq!(spilled.len(), 6000);
+    assert_contiguous(&spilled, 0);
+    assert_eq!(spilled.last().map(|(_, text)| text.as_str()), Some("6000"));
+    assert_eq!(
+        16_000usize - spilled.len(),
+        10_000,
+        "内存保留行数应恰好等于上限"
+    );
+    drop(mcp);
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn scrollback_limit_change_takes_effect_immediately() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let spill_dir = std::env::temp_dir().join(format!(
+        "ssh-bridge-scrollback-small-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    let policy = "mode = \"blacklist\"\n[scrollback]\nmax_lines = 10\n";
+    let mut mcp = Mcp::start_with_scrollback(&target.password, Some(policy), spill_dir.clone());
+    mcp.initialize();
+
+    let executed = mcp.exec(&target.spec(), "seq 1 25", None);
+    assert_not_error(&executed);
+
+    let screen = mcp.screen(&target.spec(), None, None, Some(25));
+    assert_eq!(structured(&screen).get("total_lines"), Some(&json!(25)));
+    assert_eq!(
+        screen_text(&screen),
+        (1..=25).map(|line| format!("{line}\n")).collect::<String>()
+    );
+
+    let spilled = spill_records(&spill_dir, "main", "stdout");
+    assert_eq!(spilled.len(), 15, "超过 10 行的部分立即落盘");
+    assert_contiguous(&spilled, 0);
+    assert_eq!(spilled.first().map(|(_, text)| text.as_str()), Some("1"));
+    assert_eq!(spilled.last().map(|(_, text)| text.as_str()), Some("15"));
+    assert_eq!(25usize - spilled.len(), 10);
+    drop(mcp);
+    let _ = std::fs::remove_dir_all(&spill_dir);
+}
+
+#[test]
+fn scrollback_write_failure_is_reported_but_does_not_fail_command() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let blocker = std::env::temp_dir().join(format!(
+        "ssh-bridge-scrollback-blocker-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&blocker, b"not a directory").expect("预置阻塞文件");
+    let policy = "mode = \"blacklist\"\n[scrollback]\nmax_lines = 5\n";
+    let mut mcp = Mcp::start_with_scrollback(&target.password, Some(policy), blocker.clone());
+    mcp.initialize();
+
+    let executed = mcp.exec(&target.spec(), "seq 1 10", None);
+    assert_not_error(&executed);
+    let payload = structured(&executed);
+    // 上限只有 5 行：更早的行按设计已从内存移除，但命令本身照常执行成功。
+    let expected: String = (6..=10).map(|line| format!("{line}\n")).collect();
+    assert_eq!(
+        payload.get("stdout").and_then(Value::as_str),
+        Some(expected.as_str()),
+        "落盘失败不得影响命令执行与内存里剩余的输出"
+    );
+    assert_eq!(payload.get("last_exit_code"), Some(&json!(0)));
+    assert_eq!(payload.get("truncated"), Some(&json!(true)));
+    assert!(
+        payload
+            .get("spill_write_failures")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 5,
+        "落盘失败应计数并出现在结果里：{payload}"
+    );
+    assert!(
+        payload
+            .get("spill_warning")
+            .and_then(Value::as_str)
+            .is_some_and(|warning| warning.contains("回看落盘")),
+        "落盘失败应带非致命提示：{payload}"
+    );
+    drop(mcp);
+    let _ = std::fs::remove_file(&blocker);
+}
+
+#[test]
+fn invalid_scrollback_config_is_bad_input() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start_with_policy(
+        &target.password,
+        Some("mode = \"blacklist\"\n[scrollback]\nmax_lines = 0\n"),
+    );
+    mcp.initialize();
+    let result = mcp.exec(&target.spec(), "echo hi", None);
+    assert!(is_error(&result), "非法回看配置应是工具错误：{result}");
+    assert_eq!(
+        structured(&result).get("code").and_then(Value::as_str),
+        Some("bad_input")
+    );
 }
 
 #[test]

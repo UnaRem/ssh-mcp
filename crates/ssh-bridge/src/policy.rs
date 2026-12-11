@@ -57,6 +57,14 @@
 //! path = "/var/lib/ssh_bridge/audit.jsonl"
 //! max_bytes = 8388608
 //!
+//! # 回看缓冲（可选）：每个终端每个输出流在内存里保留最近 max_lines 行，
+//! # 超出的最旧行追加到 spill_dir 下的 <host>__<terminal>__<stream>.log。
+//! # max_lines 允许 1..=100000，默认 10000；spill_dir 默认 ~/.ssh_bridge/scrollback，
+//! # 环境变量 SSH_BRIDGE_SCROLLBACK_DIR 可覆盖目录（测试用临时目录）。
+//! [scrollback]
+//! max_lines = 10000
+//! spill_dir = "~/.ssh_bridge/scrollback"
+//!
 //! # 传输专用配置（可选）。这些字段与 mode 无关：写了沙箱/上限就生效。
 //! [transfer]
 //! max_entry_bytes = 67108864      # 单条目源文件大小上限，默认 64 MiB
@@ -108,6 +116,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::audit::AuditSettings;
+use crate::scrollback::ScrollbackSettings;
 
 /// 策略模式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -232,6 +241,8 @@ pub struct PolicyConfig {
     transfer: TransferConfig,
     /// 审计日志的位置与轮转阈值；模型只能触发追加，没有其它写入通道。
     audit: AuditSettings,
+    /// 回看缓冲的内存上限与落盘目录。
+    scrollback: ScrollbackSettings,
     /// 不允许模型用 shell 写入的本机路径（审计文件、配置目录/文件）。
     protected: Vec<ProtectedPath>,
 }
@@ -246,6 +257,7 @@ impl Default for PolicyConfig {
             hosts: Vec::new(),
             transfer: TransferConfig::default(),
             audit: AuditSettings::default(),
+            scrollback: ScrollbackSettings::default(),
             protected: Vec::new(),
         };
         config.rebuild_protected(None);
@@ -389,6 +401,10 @@ impl PolicyConfig {
             Some(raw) => AuditSettings::from_section(raw.path.as_deref(), raw.max_bytes)?,
             None => AuditSettings::default(),
         };
+        let scrollback = match raw.scrollback {
+            Some(raw) => ScrollbackSettings::from_section(raw.max_lines, raw.spill_dir.as_deref())?,
+            None => ScrollbackSettings::default(),
+        };
 
         let mut hosts = Vec::new();
         let mut seen = BTreeMap::new();
@@ -431,6 +447,7 @@ impl PolicyConfig {
             hosts,
             transfer,
             audit,
+            scrollback,
             protected: Vec::new(),
         };
         config.rebuild_protected(None);
@@ -441,6 +458,7 @@ impl PolicyConfig {
     /// 只在 [`Self::load`] 里调用，保证生产路径与环境变量一致。
     fn apply_runtime(&mut self, config_path: &Path) {
         self.audit = self.audit.clone().with_env();
+        self.scrollback = self.scrollback.clone().with_env();
         self.rebuild_protected(Some(config_path));
     }
 
@@ -479,6 +497,11 @@ impl PolicyConfig {
     /// 审计日志的位置与轮转阈值。
     pub fn audit(&self) -> &AuditSettings {
         &self.audit
+    }
+
+    /// 回看缓冲的内存上限与落盘目录。
+    pub fn scrollback(&self) -> &ScrollbackSettings {
+        &self.scrollback
     }
 
     /// 传输专用配置（沙箱与大小上限）。
@@ -706,6 +729,14 @@ struct RawConfig {
     hosts: Option<BTreeMap<String, RawScope>>,
     transfer: Option<RawTransfer>,
     audit: Option<RawAudit>,
+    scrollback: Option<RawScrollback>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawScrollback {
+    max_lines: Option<u64>,
+    spill_dir: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3065,6 +3096,42 @@ command = "ls"
         let error = PolicyConfig::parse("[transfer]\nlocal_sandbox = [\"relative\"]\n")
             .expect_err("相对本机沙箱必须被拒绝");
         assert!(error.contains("绝对路径"), "{error}");
+    }
+
+    #[test]
+    fn scrollback_section_is_optional_validated_and_has_defaults() {
+        let defaults = PolicyConfig::parse("mode = \"blacklist\"\n").expect("空配置应可解析");
+        assert_eq!(defaults.scrollback().max_lines, 10_000);
+        assert_eq!(
+            defaults.scrollback().spill_dir,
+            crate::scrollback::default_spill_dir()
+        );
+
+        let spill = std::env::temp_dir()
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+            + "/ssh-bridge-scrollback-probe";
+        let config = PolicyConfig::parse(&format!(
+            "mode = \"blacklist\"\n[scrollback]\nmax_lines = 10\nspill_dir = \"{spill}\"\n"
+        ))
+        .expect("合法 [scrollback] 应可解析");
+        assert_eq!(config.scrollback().max_lines, 10);
+        assert_eq!(
+            config.scrollback().spill_dir,
+            std::path::PathBuf::from(&spill)
+        );
+
+        let error =
+            PolicyConfig::parse("[scrollback]\nmax_lines = 0\n").expect_err("0 行必须被拒绝");
+        assert!(error.contains("max_lines"), "{error}");
+        let error = PolicyConfig::parse("[scrollback]\nmax_lines = 100001\n")
+            .expect_err("超上限必须被拒绝");
+        assert!(error.contains("max_lines"), "{error}");
+        let error = PolicyConfig::parse("[scrollback]\nspill_dir = \"relative\"\n")
+            .expect_err("相对落盘目录必须被拒绝");
+        assert!(error.contains("spill_dir"), "{error}");
     }
 
     #[test]

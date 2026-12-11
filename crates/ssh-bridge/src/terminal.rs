@@ -25,14 +25,13 @@ use tokio::task::JoinHandle;
 use crate::config::Target;
 use crate::error::ToolError;
 use crate::screen::ScreenBuffer;
+use crate::scrollback::{ScrollbackSettings, SpillWriter};
 use crate::ssh::{ConnectionGuard, ConnectionKind, SshPool, TerminalChannel};
 
 /// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
 pub const DEFAULT_TERMINAL: &str = "main";
 /// 单条命令默认也是最大的等待时间。
 pub const MAX_TIMEOUT_MS: u64 = 5_000;
-/// 每个输出流保留的行数上限，溢出丢最旧的行；屏幕归约另见 `screen` 模块。
-pub const MAX_BUFFER_LINES: usize = 10_000;
 /// 单次调用最多回给模型的输出字节数；超出只截断并回报真实总量。
 pub const MAX_STREAM_BYTES: usize = 256 * 1024;
 /// 读屏省略 `lines` 时返回的末尾行数。
@@ -96,6 +95,10 @@ pub struct ExecOutcome {
     pub duration_ms: u128,
     pub connection: ConnectionKind,
     pub alive: bool,
+    /// 回看落盘的累计失败次数；非零时 `spill_warning` 说明原因。
+    pub spill_write_failures: u64,
+    /// 落盘失败的非致命提示；写入失败不影响命令结果。
+    pub spill_warning: Option<String>,
 }
 
 /// 一个终端的可观察信息，也是 `terminal list` 的条目。
@@ -146,6 +149,10 @@ pub struct ScreenReading {
     pub total_lines: u64,
     pub text: String,
     pub line_count: usize,
+    /// 回看落盘的累计失败次数。
+    pub spill_write_failures: u64,
+    /// 落盘失败的非致命提示。
+    pub spill_warning: Option<String>,
 }
 
 /// `terminal_wait` 的等待条件。正则已由调用方编译好，避免每次等待重复编译。
@@ -207,6 +214,8 @@ pub struct TerminalPool {
 
 struct PoolInner {
     ssh: SshPool,
+    /// 每终端每流的回看上限与落盘目录；进程启动时固定。
+    scrollback: ScrollbackSettings,
     hosts: Mutex<HashMap<String, Arc<HostTerminals>>>,
 }
 
@@ -230,10 +239,11 @@ impl HostState {
 }
 
 impl TerminalPool {
-    pub fn new(ssh: SshPool) -> Self {
+    pub fn new(ssh: SshPool, scrollback: ScrollbackSettings) -> Self {
         Self {
             inner: Arc::new(PoolInner {
                 ssh,
+                scrollback,
                 hosts: Mutex::new(HashMap::new()),
             }),
         }
@@ -360,6 +370,7 @@ impl TerminalPool {
             None,
             host.target.clone(),
             &self.inner.ssh,
+            &self.inner.scrollback,
         )
         .await?;
         let kind = spawned.created_via;
@@ -402,8 +413,14 @@ impl TerminalPool {
             },
         };
 
-        let terminal =
-            Terminal::spawn(id.clone(), label, host.target.clone(), &self.inner.ssh).await?;
+        let terminal = Terminal::spawn(
+            id.clone(),
+            label,
+            host.target.clone(),
+            &self.inner.ssh,
+            &self.inner.scrollback,
+        )
+        .await?;
         let info = terminal.info();
         state.terminals.insert(id, terminal);
         Ok(info)
@@ -443,6 +460,8 @@ impl TerminalPool {
                 total_lines: 0,
                 text: String::new(),
                 line_count: 0,
+                spill_write_failures: 0,
+                spill_warning: None,
             }),
             None => Err(ToolError::UnknownTerminal {
                 host: target.key(),
@@ -596,10 +615,23 @@ struct Shared {
 }
 
 impl Shared {
+    /// 测试用：默认上限与主机/终端名，不会触发落盘。
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with("", "", &ScrollbackSettings::default())
+    }
+
+    /// 按终端与配置建立两个流的缓冲；每流各自独立落盘。
+    fn new_with(host: &str, terminal: &str, scrollback: &ScrollbackSettings) -> Self {
         Self {
-            stdout: OutputBuffer::new(),
-            stderr: OutputBuffer::new(),
+            stdout: OutputBuffer::new(
+                scrollback.max_lines,
+                SpillWriter::new(&scrollback.spill_dir, host, terminal, "stdout"),
+            ),
+            stderr: OutputBuffer::new(
+                scrollback.max_lines,
+                SpillWriter::new(&scrollback.spill_dir, host, terminal, "stderr"),
+            ),
             screen: ScreenBuffer::new(),
             state: TerminalState::Idle,
             pwd: None,
@@ -610,6 +642,29 @@ impl Shared {
             last_activity: None,
             notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// 两个流合计的落盘失败次数。
+    fn spill_failures(&self) -> u64 {
+        self.stdout
+            .spill_failures()
+            .saturating_add(self.stderr.spill_failures())
+    }
+
+    /// 落盘失败的非致命提示；没有失败时为 None。
+    fn spill_warning(&self) -> Option<String> {
+        let failures = self.spill_failures();
+        if failures == 0 {
+            return None;
+        }
+        let detail = self
+            .stdout
+            .spill_error()
+            .or_else(|| self.stderr.spill_error())
+            .unwrap_or("未知错误");
+        Some(format!(
+            "回看落盘写入失败 {failures} 次（最后错误：{detail}）；内存仍保留最近行，命令执行不受影响"
+        ))
     }
 
     /// 记录一次远端活动并唤醒等待者。读任务在每次交付数据后调用。
@@ -646,6 +701,7 @@ impl Terminal {
         label: Option<String>,
         target: Target,
         ssh: &SshPool,
+        scrollback: &ScrollbackSettings,
     ) -> Result<Arc<Terminal>, ToolError> {
         let TerminalChannel {
             channel,
@@ -660,7 +716,11 @@ impl Terminal {
                 target: target.key(),
                 message: format!("在远端启动 {SHELL_COMMAND} 失败：{error}"),
             })?;
-        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let shared = Arc::new(StdMutex::new(Shared::new_with(
+            &target.key(),
+            &id,
+            scrollback,
+        )));
         let (sender, receiver) = unbounded_channel();
         let reader = tokio::spawn(reader_loop(read_half, shared.clone(), sender));
         let terminal = Arc::new(Terminal {
@@ -891,6 +951,8 @@ impl Terminal {
             duration_ms: started.elapsed().as_millis(),
             connection: ConnectionKind::Reused,
             alive: shared.alive,
+            spill_write_failures: shared.spill_failures(),
+            spill_warning: shared.spill_warning(),
         }
     }
 
@@ -1025,6 +1087,8 @@ impl Terminal {
             total_lines: page.total_lines,
             text: page.text,
             line_count: page.line_count,
+            spill_write_failures: shared.spill_failures(),
+            spill_warning: shared.spill_warning(),
         }
     }
 
@@ -1462,11 +1526,14 @@ fn has_heredoc(chars: &[char]) -> bool {
     })
 }
 
-/// 有界行缓冲：保留最近 `MAX_BUFFER_LINES` 行，同时给出单调递增的行号。
+/// 有界行缓冲：每个流只保留最近 `max_lines` 行，同时给出单调递增的行号。
+/// 溢出的最旧行在移除内存之前追加到落盘文件，顺序与远端输出一致。
 struct OutputBuffer {
     lines: VecDeque<Line>,
     next_seq: u64,
     partial: Vec<u8>,
+    max_lines: usize,
+    spill: SpillWriter,
 }
 
 struct Line {
@@ -1475,12 +1542,37 @@ struct Line {
 }
 
 impl OutputBuffer {
-    fn new() -> Self {
+    fn new(max_lines: usize, spill: SpillWriter) -> Self {
         Self {
             lines: VecDeque::new(),
             next_seq: 0,
             partial: Vec::new(),
+            // 配置层保证 >= 1；这里再兜底一次，避免异常值让内存无界增长。
+            max_lines: max_lines.max(1),
+            spill,
         }
+    }
+
+    /// 落盘累计失败次数。
+    fn spill_failures(&self) -> u64 {
+        self.spill.failures()
+    }
+
+    /// 落盘最后一次失败说明。
+    fn spill_error(&self) -> Option<&str> {
+        self.spill.last_error()
+    }
+
+    /// 落盘文件路径（测试与排查用）。
+    #[cfg(test)]
+    fn spill_path(&self) -> &std::path::Path {
+        self.spill.path()
+    }
+
+    /// 当前内存里的行数（测试用）。
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lines.len()
     }
 
     fn next_seq(&self) -> u64 {
@@ -1517,8 +1609,11 @@ impl OutputBuffer {
             text,
         });
         self.next_seq += 1;
-        while self.lines.len() > MAX_BUFFER_LINES {
-            self.lines.pop_front();
+        while self.lines.len() > self.max_lines {
+            let Some(oldest) = self.lines.pop_front() else {
+                break;
+            };
+            self.spill.write_line(oldest.seq, &oldest.text);
         }
     }
 
@@ -1668,21 +1763,54 @@ mod tests {
         );
     }
 
+    fn test_buffer(max_lines: usize) -> OutputBuffer {
+        let dir = std::env::temp_dir().join("ssh-bridge-terminal-unit-unused");
+        OutputBuffer::new(
+            max_lines,
+            SpillWriter::new(&dir, "unit-host", "main", "stdout"),
+        )
+    }
+
     #[test]
     fn buffer_truncates_but_reports_real_total() {
-        let mut buffer = OutputBuffer::new();
+        let mut buffer = test_buffer(10_000);
         buffer.push_bytes(b"abcdefgh\n");
         let collected = buffer.collect(0, buffer.next_seq());
         assert_eq!(collected.text, "abcdefgh\n");
         assert_eq!(collected.bytes, 9);
         assert!(!collected.truncated);
 
-        let mut limited = OutputBuffer::new();
+        let mut limited = test_buffer(10_000);
         limited.push_bytes(&vec![b'x'; MAX_STREAM_BYTES + 10]);
         limited.push_bytes(b"\n");
         let collected = limited.collect(0, limited.next_seq());
         assert!(collected.truncated);
         assert_eq!(collected.bytes, MAX_STREAM_BYTES + 11);
+    }
+
+    #[test]
+    fn ring_spills_oldest_lines_in_order_and_bounds_memory() {
+        let dir =
+            std::env::temp_dir().join(format!("ssh-bridge-ring-{}", uuid::Uuid::new_v4().simple()));
+        let mut buffer =
+            OutputBuffer::new(5, SpillWriter::new(&dir, "unit-host", "main", "stdout"));
+        for index in 0..8 {
+            let line = format!("line{index}\n");
+            buffer.push_bytes(line.as_bytes());
+        }
+        assert_eq!(buffer.len(), 5, "内存行数不得超过上限");
+        assert_eq!(buffer.spill_failures(), 0);
+        let spilled = std::fs::read_to_string(buffer.spill_path()).expect("落盘文件应可读");
+        assert_eq!(
+            spilled, "0\tline0\n1\tline1\n2\tline2\n",
+            "最旧的三行按序先落盘"
+        );
+        // 内存里剩下的行 seq 连续，内容与落盘顺序吻合。
+        let collected = buffer.collect(3, buffer.next_seq());
+        assert_eq!(collected.text, "line3\nline4\nline5\nline6\nline7\n");
+        assert!(!collected.truncated);
+        assert_eq!(buffer.next_seq(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

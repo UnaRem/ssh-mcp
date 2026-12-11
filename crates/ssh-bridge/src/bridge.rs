@@ -27,6 +27,7 @@ use crate::config::{SshConfig, default_config_path};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
 use crate::policy::{self, Decision, PolicyConfig, PolicyMode};
+use crate::scrollback::ScrollbackSettings;
 use crate::ssh::SshPool;
 use crate::terminal::{
     DEFAULT_QUIET_MS, DEFAULT_SCREEN_LINES, DEFAULT_WAIT_TIMEOUT_MS, MAX_QUIET_MS,
@@ -291,8 +292,13 @@ impl SshBridge {
             Ok(policy) => policy.audit().clone(),
             Err(_) => crate::audit::AuditSettings::default().with_env(),
         };
+        let scrollback = match &policy {
+            Ok(policy) => policy.scrollback().clone(),
+            Err(_) => ScrollbackSettings::default(),
+        }
+        .with_env();
         Self {
-            terminals: TerminalPool::new(ssh.clone()),
+            terminals: TerminalPool::new(ssh.clone(), scrollback),
             ssh,
             config: Arc::new(config),
             policy: Arc::new(policy),
@@ -415,6 +421,8 @@ impl SshBridge {
             "stdout_bytes": outcome.stdout.bytes,
             "stderr_bytes": outcome.stderr.bytes,
             "truncated": truncated,
+            "spill_write_failures": outcome.spill_write_failures,
+            "spill_warning": outcome.spill_warning,
             "timed_out": outcome.timed_out,
             "timeout_ms": effective,
             "timeout_ms_requested": requested,
@@ -503,6 +511,8 @@ impl SshBridge {
             "total_lines": reading.total_lines,
             "text": reading.text,
             "line_count": reading.line_count,
+            "spill_write_failures": reading.spill_write_failures,
+            "spill_warning": reading.spill_warning,
         }))
     }
 
