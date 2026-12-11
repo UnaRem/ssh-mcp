@@ -51,6 +51,12 @@
 //! command = "docker"
 //! args_prefix = ["rm"]
 //!
+//! # 审计日志（可选）。默认 ~/.ssh_bridge/audit.jsonl、8 MiB 轮转；
+//! # 环境变量 SSH_BRIDGE_AUDIT 覆盖 path（测试用临时目录）。
+//! [audit]
+//! path = "/var/lib/ssh_bridge/audit.jsonl"
+//! max_bytes = 8388608
+//!
 //! # 传输专用配置（可选）。这些字段与 mode 无关：写了沙箱/上限就生效。
 //! [transfer]
 //! max_entry_bytes = 67108864      # 单条目源文件大小上限，默认 64 MiB
@@ -91,11 +97,17 @@
 //! - 单凭命令文本无法感知远端别名、shell 函数、`PATH` 与 `BASH_ENV` 的影响。
 //! - 红线按文本路径匹配：参数里出现受保护路径即拒绝，因此 `echo /etc/shadow`
 //!   这类只打印路径的用法也会被拒（保守选择）。
+//! - 审计文件与配置目录（`~/.ssh_bridge`、实际加载的 config.toml）对**写操作**受保护：
+//!   重定向写、`tee`、`sed -i`、`cp`/`mv`/`rm` 等携带该路径时返回 `policy_denied`
+//!   （规则 `redline:audit-write` / `redline:config-write`）。只读命令（如 `cat`）
+//!   不在此列；用变量拼出的路径、`python -c` 之类无法静态判定，黑名单模式拦不住。
 //! - 配置在进程启动时读取一次；修改配置后需要重启桥。
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+
+use crate::audit::AuditSettings;
 
 /// 策略模式。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -210,7 +222,7 @@ impl Default for TransferConfig {
 }
 
 /// 解析并校验后的策略配置。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PolicyConfig {
     mode: PolicyMode,
     sandbox: Vec<String>,
@@ -218,6 +230,69 @@ pub struct PolicyConfig {
     redlines: Vec<RedlineRule>,
     hosts: Vec<HostScope>,
     transfer: TransferConfig,
+    /// 审计日志的位置与轮转阈值；模型只能触发追加，没有其它写入通道。
+    audit: AuditSettings,
+    /// 不允许模型用 shell 写入的本机路径（审计文件、配置目录/文件）。
+    protected: Vec<ProtectedPath>,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        let mut config = Self {
+            mode: PolicyMode::default(),
+            sandbox: Vec::new(),
+            allow: Vec::new(),
+            redlines: Vec::new(),
+            hosts: Vec::new(),
+            transfer: TransferConfig::default(),
+            audit: AuditSettings::default(),
+            protected: Vec::new(),
+        };
+        config.rebuild_protected(None);
+        config
+    }
+}
+
+/// 一条受保护的本地路径：命令里的写操作命中它即拒绝。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProtectedPath {
+    /// 规范化后的路径文本（`/` 分隔；`~` 保留为家目录缩写）。
+    path: String,
+    /// 保护整个目录：命中目录本身或目录下任意路径。
+    directory: bool,
+    /// 命中时写进 `policy_denied.rule` 的规则名。
+    rule: &'static str,
+}
+
+impl ProtectedPath {
+    /// 命令里的路径词是否命中该保护项。
+    fn covers(&self, candidate: &str) -> bool {
+        let normalized = normalize_local_path(candidate);
+        if normalized == self.path {
+            return true;
+        }
+        self.directory
+            && normalized
+                .strip_prefix(self.path.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn hit(&self) -> RuleHit {
+        let detail = match self.rule {
+            "redline:audit-write" => format!(
+                "命中受保护路径：审计日志 {} 只允许桥进程追加，命令里的写操作被拒绝",
+                self.path
+            ),
+            _ => format!(
+                "命中受保护路径：配置 {} 由人维护，命令里的写操作被拒绝",
+                self.path
+            ),
+        };
+        RuleHit {
+            rule: self.rule.to_string(),
+            detail,
+        }
+    }
 }
 
 /// 策略配置的默认路径：`SSH_BRIDGE_CONFIG` 或 `~/.ssh_bridge/config.toml`。
@@ -241,6 +316,8 @@ pub struct EffectivePolicy {
     pub redlines: Vec<RedlineRule>,
     /// 命中的 host 覆盖键，便于结果里说明规则来源。
     pub host: Option<String>,
+    /// 不允许模型用 shell 写入的本机路径；与 host、mode 无关。
+    pub(crate) protected: Vec<ProtectedPath>,
 }
 
 /// 策略判定结果。
@@ -271,21 +348,30 @@ impl PolicyConfig {
     /// 从文件加载；文件不存在返回默认配置（黑名单 + 内置红线）。
     ///
     /// 解析或校验失败的错误信息带文件路径，TOML 语法错误还会带行列号。
+    /// 不管文件是否存在，加载后都会应用 `SSH_BRIDGE_AUDIT` 覆盖并重建
+    /// 「审计文件 + 配置目录」的写保护。
     pub fn load(path: &Path) -> Result<Self, String> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                let mut config = Self::default();
+                config.apply_runtime(path);
+                return Ok(config);
             }
             Err(error) => {
                 return Err(format!("策略配置 {} 无法读取：{error}", path.display()));
             }
         };
-        Self::parse(&content)
-            .map_err(|message| format!("策略配置 {} 无法使用：{message}", path.display()))
+        let mut config = Self::parse(&content)
+            .map_err(|message| format!("策略配置 {} 无法使用：{message}", path.display()))?;
+        config.apply_runtime(path);
+        Ok(config)
     }
 
     /// 从文本解析并校验。错误信息里的 TOML 语法错误带行列号。
+    ///
+    /// 这里不读环境变量，审计路径只取 `[audit] path`（或默认路径），便于测试；
+    /// 生产入口 [`Self::load`] 会再应用 `SSH_BRIDGE_AUDIT`。
     pub fn parse(content: &str) -> Result<Self, String> {
         let raw: RawConfig = toml::from_str(content).map_err(|error| error.to_string())?;
         let mode = match raw.mode {
@@ -299,6 +385,10 @@ impl PolicyConfig {
         let allow = parse_allow(raw.allow.unwrap_or_default(), "全局")?;
         let redlines = parse_redlines(raw.redlines.unwrap_or_default(), "全局")?;
         let transfer = parse_transfer(raw.transfer)?;
+        let audit = match raw.audit {
+            Some(raw) => AuditSettings::from_section(raw.path.as_deref(), raw.max_bytes)?,
+            None => AuditSettings::default(),
+        };
 
         let mut hosts = Vec::new();
         let mut seen = BTreeMap::new();
@@ -333,14 +423,62 @@ impl PolicyConfig {
             });
         }
 
-        Ok(Self {
+        let mut config = Self {
             mode,
             sandbox,
             allow,
             redlines,
             hosts,
             transfer,
-        })
+            audit,
+            protected: Vec::new(),
+        };
+        config.rebuild_protected(None);
+        Ok(config)
+    }
+
+    /// 应用运行时上下文：环境变量覆盖审计路径；保护实际加载的配置文件。
+    /// 只在 [`Self::load`] 里调用，保证生产路径与环境变量一致。
+    fn apply_runtime(&mut self, config_path: &Path) {
+        self.audit = self.audit.clone().with_env();
+        self.rebuild_protected(Some(config_path));
+    }
+
+    /// 重建「模型不得写入」的路径清单。`config_path` 为实际加载的策略文件
+    /// （文件不存在时也按该路径保护，防止模型抢先创建它）。
+    fn rebuild_protected(&mut self, config_path: Option<&Path>) {
+        let mut protected = Vec::new();
+        push_protected(
+            &mut protected,
+            &self.audit.path,
+            false,
+            "redline:audit-write",
+        );
+        // 默认配置目录始终受保护（策略、凭据与审计都放在这里）。
+        push_protected(
+            &mut protected,
+            &default_config_dir(),
+            true,
+            "redline:config-write",
+        );
+        if let Some(path) = config_path {
+            push_protected(&mut protected, path, false, "redline:config-write");
+            // 只有真正落在 ~/.ssh_bridge 里的配置才把整个目录设为禁区；
+            // 临时目录里的测试配置只保护文件本身，避免误伤同目录的工作文件。
+            if let Some(parent) = path.parent()
+                && parent
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy() == ".ssh_bridge")
+            {
+                push_protected(&mut protected, parent, true, "redline:config-write");
+            }
+        }
+        self.protected = protected;
+    }
+
+    /// 审计日志的位置与轮转阈值。
+    pub fn audit(&self) -> &AuditSettings {
+        &self.audit
     }
 
     /// 传输专用配置（沙箱与大小上限）。
@@ -371,8 +509,163 @@ impl PolicyConfig {
             allow,
             redlines,
             host: scope.map(|scope| scope.key.clone()),
+            protected: self.protected.clone(),
         }
     }
+}
+
+/// 默认配置目录：`~/.ssh_bridge`。
+fn default_config_dir() -> PathBuf {
+    crate::config::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".ssh_bridge")
+}
+
+/// 登记一个受保护路径；同时登记 `~/...` 形式，让命令里的家目录缩写也能命中。
+fn push_protected(list: &mut Vec<ProtectedPath>, path: &Path, directory: bool, rule: &'static str) {
+    let text = normalize_local_path(&path.to_string_lossy());
+    if text.is_empty() {
+        return;
+    }
+    push_unique(list, &text, directory, rule);
+    if let Some(home) = crate::config::home_dir() {
+        let home = normalize_local_path(&home.to_string_lossy());
+        if let Some(rest) = text.strip_prefix(home.as_str())
+            && let Some(rest) = rest.strip_prefix('/')
+        {
+            push_unique(list, &format!("~/{rest}"), directory, rule);
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<ProtectedPath>, path: &str, directory: bool, rule: &'static str) {
+    if list
+        .iter()
+        .any(|entry| entry.path == path && entry.directory == directory)
+    {
+        return;
+    }
+    list.push(ProtectedPath {
+        path: path.to_string(),
+        directory,
+        rule,
+    });
+}
+
+/// 规范化本机路径文本：统一 `/` 分隔、消掉 `.`/`..` 与重复分隔符，
+/// 保留开头的 `/`、`C:` 盘符与 `~` 前缀。只做词法处理，不访问文件系统。
+fn normalize_local_path(raw: &str) -> String {
+    let text = raw.trim().replace('\\', "/");
+    let bytes = text.as_bytes();
+    let (root, rest) = if text.starts_with('/') {
+        ("/", text.as_str())
+    } else if bytes.len() >= 2 && bytes[1] == b':' {
+        // Windows 盘符：`C:` + 其余部分。
+        (text[..2].trim_end_matches('/'), &text[2..])
+    } else {
+        ("", text.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if root.is_empty() {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if root.is_empty() {
+        joined
+    } else if joined.is_empty() {
+        root.to_string()
+    } else if root.ends_with('/') {
+        format!("{root}{joined}")
+    } else {
+        format!("{root}/{joined}")
+    }
+}
+
+/// 写类命令：只要任一参数命中受保护路径就拒绝（含源参数，防止把配置/审计拷走）。
+fn writes_with_any_argument(name: &str) -> bool {
+    matches!(
+        name,
+        "tee"
+            | "cp"
+            | "mv"
+            | "install"
+            | "ln"
+            | "rsync"
+            | "scp"
+            | "touch"
+            | "truncate"
+            | "dd"
+            | "rm"
+            | "unlink"
+            | "shred"
+            | "chmod"
+            | "chown"
+            | "chgrp"
+            | "mkdir"
+            | "rmdir"
+            | "sponge"
+    )
+}
+
+/// `sed -i` / `perl -i` 这类原地编辑只有带原地参数时才算写。
+fn is_in_place_editor(name: &str, argv: &[Word]) -> bool {
+    matches!(name, "sed" | "perl")
+        && argv.iter().skip(1).any(|word| {
+            word.text == "--in-place"
+                || word.text.starts_with("--in-place=")
+                || word.text.starts_with("-i")
+        })
+}
+
+/// 命令里对受保护路径的写操作：重定向写、写类命令的参数、原地编辑器的参数。
+fn protected_write_hit(
+    argv: &[Word],
+    redirects: &[Redirect],
+    protected: &[ProtectedPath],
+) -> Option<RuleHit> {
+    if protected.is_empty() {
+        return None;
+    }
+    for redirect in redirects {
+        if matches!(redirect.op, RedirectOp::Write | RedirectOp::Append)
+            && let Some(hit) = protected_target_hit(&redirect.target.text, protected)
+        {
+            return Some(hit);
+        }
+    }
+    let head = argv.first()?;
+    let name = base_name(&head.text);
+    if !writes_with_any_argument(name) && !is_in_place_editor(name, argv) {
+        return None;
+    }
+    for word in argv.iter().skip(1) {
+        if let Some(hit) = protected_target_hit(&word.text, protected) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// 一个词（或 `--flag=值` 里的值）是否命中受保护路径。
+fn protected_target_hit(text: &str, protected: &[ProtectedPath]) -> Option<RuleHit> {
+    let mut candidates = vec![text];
+    if let Some((_, value)) = text.split_once('=') {
+        candidates.push(value);
+    }
+    candidates
+        .into_iter()
+        .find_map(|candidate| protected.iter().find(|entry| entry.covers(candidate)))
+        .map(ProtectedPath::hit)
 }
 
 /// 纯函数入口：给定配置、host 候选串与命令文本，返回判定与生效策略。
@@ -412,6 +705,14 @@ struct RawConfig {
     redlines: Option<Vec<RawRedline>>,
     hosts: Option<BTreeMap<String, RawScope>>,
     transfer: Option<RawTransfer>,
+    audit: Option<RawAudit>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAudit {
+    path: Option<String>,
+    max_bytes: Option<u64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1669,6 +1970,10 @@ fn redline_hit(argv: &[Word], redirects: &[Redirect], policy: &EffectivePolicy) 
         }
     }
 
+    if let Some(hit) = protected_write_hit(argv, redirects, &policy.protected) {
+        return Some(hit);
+    }
+
     for rule in &policy.redlines {
         let matches_command = argv.first().is_some_and(|head| {
             !head.dynamic && (head.text == rule.command || base_name(&head.text) == rule.command)
@@ -2767,5 +3072,131 @@ command = "ls"
         assert_denied(&whitelist(), "echo 'unterminated", "dynamic:unparsed");
         // 黑名单模式尽力拆解，未闭合引号本身不构成红线。
         assert_allowed(&blacklist(), "echo 'unterminated");
+    }
+
+    /// 审计文件的探测路径：绝对、`/` 分隔，跨平台都能写进配置。
+    fn audit_probe() -> String {
+        std::env::temp_dir()
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+            + "/ssh-bridge-audit-probe/audit.jsonl"
+    }
+
+    fn audit_protected() -> PolicyConfig {
+        PolicyConfig::parse(&format!(
+            "mode = \"blacklist\"\n[audit]\npath = \"{}\"\nmax_bytes = 1024\n",
+            audit_probe()
+        ))
+        .expect("带 [audit] 的策略配置应可解析")
+    }
+
+    #[test]
+    fn writes_to_audit_file_are_denied() {
+        let config = audit_protected();
+        let audit = audit_probe();
+        let commands = [
+            format!("echo x > {audit}"),
+            format!("echo x >> {audit}"),
+            format!("tee {audit}"),
+            format!("tee -a {audit}"),
+            format!("sed -i s/a/b/ {audit}"),
+            format!("sed --in-place s/a/b/ {audit}"),
+            format!("cp {audit} /tmp/stolen.jsonl"),
+            format!("mv /tmp/forged.jsonl {audit}"),
+            format!("rm -f {audit}"),
+            format!("chmod 777 {audit}"),
+            format!("dd of={audit}"),
+            format!("bash -c 'echo x > {audit}'"),
+            format!("sudo tee {audit}"),
+        ];
+        for command in commands {
+            assert_denied(&config, &command, "redline:audit-write");
+        }
+    }
+
+    #[test]
+    fn read_only_commands_on_audit_file_are_allowed() {
+        let config = audit_protected();
+        let audit = audit_probe();
+        assert_allowed(&config, &format!("cat {audit}"));
+        assert_allowed(&config, &format!("wc -l {audit}"));
+        assert_allowed(&config, &format!("grep -c policy {audit}"));
+    }
+
+    #[test]
+    fn writes_into_config_directory_are_denied() {
+        let config = PolicyConfig::default();
+        let config_file = default_config_dir()
+            .join("config.toml")
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_denied(
+            &config,
+            &format!("echo x > {config_file}"),
+            "redline:config-write",
+        );
+        assert_denied(
+            &config,
+            &format!("sed -i s/mode = .*/mode = \\\"whitelist\\\"/ {config_file}"),
+            "redline:config-write",
+        );
+        assert_denied(
+            &config,
+            &format!("mv {config_file} /tmp/old.toml"),
+            "redline:config-write",
+        );
+        let dir = default_config_dir().to_string_lossy().replace('\\', "/");
+        assert_denied(&config, &format!("rm -rf {dir}"), "redline:config-write");
+        if crate::config::home_dir().is_some() {
+            assert_denied(
+                &config,
+                "echo x > ~/.ssh_bridge/config.toml",
+                "redline:config-write",
+            );
+            assert_denied(
+                &config,
+                "echo x >> ~/.ssh_bridge/audit.jsonl",
+                "redline:audit-write",
+            );
+        }
+    }
+
+    #[test]
+    fn audit_section_is_validated() {
+        let error = PolicyConfig::parse("[audit]\nmax_bytes = 0\n").expect_err("零阈值应被拒绝");
+        assert!(error.contains("max_bytes"), "{error}");
+
+        let error = PolicyConfig::parse("[audit]\npath = \"relative/audit.jsonl\"\n")
+            .expect_err("相对路径");
+        assert!(error.contains("绝对路径"), "{error}");
+
+        let error = PolicyConfig::parse("[audit]\npath = \"\"\n").expect_err("空路径");
+        assert!(error.contains("不能为空"), "{error}");
+
+        let error = PolicyConfig::parse("[audit]\nsize = 1\n").expect_err("未知字段必须被拒绝");
+        assert!(error.contains("line"), "TOML 错误应带行号：{error}");
+
+        let defaults = PolicyConfig::parse("mode = \"blacklist\"\n").expect("省略 [audit]");
+        assert_eq!(defaults.audit().max_bytes, crate::audit::DEFAULT_MAX_BYTES);
+        assert_eq!(defaults.audit().path, crate::audit::default_path());
+    }
+
+    #[test]
+    fn protected_paths_are_not_affected_by_host_overrides() {
+        let config = PolicyConfig::parse(&format!(
+            "mode = \"whitelist\"\n[hosts.devbox]\nmode = \"blacklist\"\n[audit]\npath = \"{}\"\n",
+            audit_probe()
+        ))
+        .expect("host 覆盖配置应可解析");
+        let audit = audit_probe();
+        for host in ["devbox", "other"] {
+            let checked = check(&config, &[host], &format!("tee {audit}"));
+            match checked.decision {
+                Decision::Deny(denial) => assert_eq!(denial.rule, "redline:audit-write"),
+                Decision::Allow => panic!("主机 {host} 上也必须拒绝写审计文件"),
+            }
+        }
     }
 }

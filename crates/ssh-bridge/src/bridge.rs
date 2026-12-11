@@ -4,9 +4,13 @@
 //! `terminal_screen`（读取可见屏幕）、`terminal_wait`（在服务端等待条件成立）与
 //! `transfer`（经 SFTP 批量上传 / 下载并核对两端 sha256）。
 //! 命令失败、超时与截断都以结果字段表达，只有请求本身不成立时才返回工具错误。
+//!
+//! 每次工具调用结束后追加一行 JSON 审计（位置见 [`crate::audit`]）；被策略拒绝的
+//! 调用同样留痕。审计写入失败不会改变工具结果，只在结果里附加 `audit_warning` 与
+//! `audit_write_failures`。
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 
@@ -18,6 +22,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::audit::{AuditLog, AuditRecord, TransferAuditEntry};
 use crate::config::{SshConfig, default_config_path};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
@@ -136,6 +141,16 @@ struct SshBridge {
     /// 策略配置在启动时加载一次；加载失败会保存错误，让每次 `terminal_exec`
     /// 返回 `bad_input`，而不是悄悄退回默认策略。
     policy: Arc<Result<PolicyConfig, String>>,
+    /// 每次工具调用追加一行的审计日志。模型没有任何写入通道，只能间接触发追加。
+    audit: Arc<AuditLog>,
+}
+
+/// 一次工具调用里与审计有关的入参快照（与连接、策略无关）。
+struct AuditCall {
+    tool: &'static str,
+    host: Option<String>,
+    terminal: Option<String>,
+    command: Option<String>,
 }
 
 #[tool_router]
@@ -148,13 +163,17 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TerminalExecParams>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let started = Instant::now();
         let host = params.host.clone();
+        let call = AuditCall {
+            tool: "terminal_exec",
+            host: Some(host.clone()),
+            terminal: params.terminal.clone(),
+            command: Some(params.command.clone()),
+        };
         let outcome = self.execute(params).await;
         let notice = self.reset_notice(&host).await;
-        match outcome {
-            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
-            Err(error) => Err(structured_error(&error, notice)),
-        }
+        self.finish(call, started, outcome, notice)
     }
 
     #[tool(
@@ -165,13 +184,17 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TerminalParams>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let started = Instant::now();
         let host = params.host.clone();
+        let call = AuditCall {
+            tool: "terminal",
+            host: Some(host.clone()),
+            terminal: params.terminal.clone(),
+            command: None,
+        };
         let outcome = self.manage_terminal(params).await;
         let notice = self.reset_notice(&host).await;
-        match outcome {
-            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
-            Err(error) => Err(structured_error(&error, notice)),
-        }
+        self.finish(call, started, outcome, notice)
     }
 
     #[tool(
@@ -182,13 +205,17 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TerminalScreenParams>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let started = Instant::now();
         let host = params.host.clone();
+        let call = AuditCall {
+            tool: "terminal_screen",
+            host: Some(host.clone()),
+            terminal: params.terminal.clone(),
+            command: None,
+        };
         let outcome = self.read_screen(params).await;
         let notice = self.reset_notice(&host).await;
-        match outcome {
-            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
-            Err(error) => Err(structured_error(&error, notice)),
-        }
+        self.finish(call, started, outcome, notice)
     }
 
     #[tool(
@@ -199,16 +226,20 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TransferParams>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let started = Instant::now();
         let host = params.host().map(str::to_string);
+        let call = AuditCall {
+            tool: "transfer",
+            host: host.clone(),
+            terminal: None,
+            command: None,
+        };
         let outcome = self.transfer_entries(params).await;
-        let notice = match host {
-            Some(host) => self.reset_notice(&host).await,
+        let notice = match &host {
+            Some(host) => self.reset_notice(host).await,
             None => None,
         };
-        match outcome {
-            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
-            Err(error) => Err(structured_error(&error, notice)),
-        }
+        self.finish(call, started, outcome, notice)
     }
 
     #[tool(
@@ -219,13 +250,17 @@ impl SshBridge {
         &self,
         Parameters(params): Parameters<TerminalWaitParams>,
     ) -> Result<CallToolResult, CallToolResult> {
+        let started = Instant::now();
         let host = params.host.clone();
+        let call = AuditCall {
+            tool: "terminal_wait",
+            host: Some(host.clone()),
+            terminal: params.terminal.clone(),
+            command: None,
+        };
         let outcome = self.wait_for(params).await;
         let notice = self.reset_notice(&host).await;
-        match outcome {
-            Ok(value) => Ok(structured_ok(attach_notice(value, notice))),
-            Err(error) => Err(structured_error(&error, notice)),
-        }
+        self.finish(call, started, outcome, notice)
     }
 }
 
@@ -251,11 +286,69 @@ impl SshBridge {
             }
         };
         let ssh = SshPool::new(host_key_policy, default_path());
+        // 策略加载失败也要留下审计：此时退回默认路径 + SSH_BRIDGE_AUDIT 覆盖。
+        let audit_settings = match &policy {
+            Ok(policy) => policy.audit().clone(),
+            Err(_) => crate::audit::AuditSettings::default().with_env(),
+        };
         Self {
             terminals: TerminalPool::new(ssh.clone()),
             ssh,
             config: Arc::new(config),
             policy: Arc::new(policy),
+            audit: Arc::new(AuditLog::new(audit_settings)),
+        }
+    }
+
+    /// 收尾：把结果/错误体按需附加重置提醒，追加一行审计，再转成 MCP 返回。
+    /// 审计写入失败只往结果里加 `audit_warning` 与累计计数，不改变成功/失败。
+    fn finish(
+        &self,
+        call: AuditCall,
+        started: Instant,
+        outcome: Result<Value, ToolError>,
+        notice: Option<String>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let failed = outcome.is_err();
+        let payload = match outcome {
+            Ok(value) => attach_notice(value, notice),
+            Err(error) => attach_notice(error.payload(), notice),
+        };
+        let result_bytes = serde_json::to_vec(&payload)
+            .map(|bytes| bytes.len() as u64)
+            .unwrap_or(0);
+
+        let mut record = AuditRecord::new(call.tool);
+        record.host = call.host;
+        record.terminal = call.terminal.or_else(|| payload_str(&payload, "terminal"));
+        record.command = call.command;
+        record.ok = payload
+            .get("ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(!failed);
+        record.error_code = if failed {
+            payload_str(&payload, "code")
+        } else {
+            None
+        };
+        record.policy_rule = policy_rule_of(&payload);
+        record.result_bytes = result_bytes;
+        record.duration_ms = duration_ms;
+        if call.tool == "transfer" {
+            let (count, entries) = transfer_audit(&payload);
+            record.transfer_entry_count = count;
+            record.transfer_entries = entries;
+        }
+
+        let payload = match self.audit.record(&record) {
+            Ok(()) => payload,
+            Err(error) => with_audit_warning(payload, &error, self.audit.failures()),
+        };
+        if failed {
+            Err(CallToolResult::structured_error(payload))
+        } else {
+            Ok(structured_ok(payload))
         }
     }
 
@@ -601,13 +694,9 @@ fn terminal_created(info: &TerminalInfo, host: &str) -> Value {
 )]
 impl ServerHandler for SshBridge {}
 
+/// 工具错误的返回体已并入 [`SshBridge::finish`]；这里只保留结果构造的基本函数。
 fn structured_ok(value: Value) -> CallToolResult {
     CallToolResult::structured(value)
-}
-
-/// 工具错误的返回体；该主机有待派发的重置提醒时一并带上，提醒随本次返回清除。
-fn structured_error(error: &ToolError, notice: Option<String>) -> CallToolResult {
-    CallToolResult::structured_error(attach_notice(error.payload(), notice))
 }
 
 /// 只有在「刚重连成功、还没提醒过」时才给结果加上两个字段。
@@ -617,6 +706,67 @@ fn attach_notice(mut payload: Value, notice: Option<String>) -> Value {
         object.insert("warning".to_string(), json!(notice));
     }
     payload
+}
+
+/// 审计写入失败时的非致命提示：保留原结果，附加原因与累计失败次数。
+fn with_audit_warning(mut payload: Value, error: &str, failures: u64) -> Value {
+    if let Some(object) = payload.as_object_mut() {
+        object.insert(
+            "audit_warning".to_string(),
+            json!(format!("审计写入失败（本次调用结果不受影响）：{error}")),
+        );
+        object.insert("audit_write_failures".to_string(), json!(failures));
+    }
+    payload
+}
+
+fn payload_str(payload: &Value, key: &str) -> Option<String> {
+    payload.get(key).and_then(Value::as_str).map(str::to_string)
+}
+
+/// 命中的策略规则：顶层 `policy_denied` 直接用 `rule`；传输里任一条被沙箱拒绝时
+/// 记 `transfer:sandbox`（单条规则的细节留在结果 `entries` 里）。
+fn policy_rule_of(payload: &Value) -> Option<String> {
+    if let Some(rule) = payload.get("rule").and_then(Value::as_str) {
+        return Some(rule.to_string());
+    }
+    let entries = payload.get("entries")?.as_array()?;
+    entries
+        .iter()
+        .any(|entry| entry.get("error_code").and_then(Value::as_str) == Some("policy_denied"))
+        .then(|| "transfer:sandbox".to_string())
+}
+
+/// 从传输结果里抽取审计需要的条目数、序号/方向与 sha256（不记内容）。
+fn transfer_audit(payload: &Value) -> (Option<u64>, Option<Vec<TransferAuditEntry>>) {
+    let count = payload.get("entry_count").and_then(Value::as_u64);
+    let entries = payload
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .enumerate()
+                .map(|(position, entry)| TransferAuditEntry {
+                    index: entry
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|index| index as usize)
+                        .unwrap_or(position),
+                    op: entry
+                        .get("op")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    sha256: entry
+                        .get("sha256_local")
+                        .and_then(Value::as_str)
+                        .or_else(|| entry.get("sha256_remote").and_then(Value::as_str))
+                        .map(str::to_string),
+                })
+                .collect::<Vec<_>>()
+        });
+    (count, entries)
 }
 
 /// 以 stdio 启动 MCP 服务，直到客户端关闭连接。
@@ -889,5 +1039,69 @@ mod tests {
             "kind": "forever",
         }))
         .expect_err("未知 kind 必须反序列化失败");
+    }
+
+    #[test]
+    fn audit_write_failure_is_reported_without_changing_the_result() {
+        let payload = with_audit_warning(
+            json!({"ok": true, "terminal": "main", "stdout": "hi"}),
+            "无法创建审计目录",
+            3,
+        );
+        assert_eq!(payload["ok"], true, "审计失败不能改变成功状态");
+        assert_eq!(payload["terminal"], "main");
+        assert_eq!(payload["stdout"], "hi");
+        assert_eq!(payload["audit_write_failures"], 3);
+        assert!(
+            payload["audit_warning"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("审计写入失败"),
+            "失败必须显式提示：{payload}"
+        );
+    }
+
+    #[test]
+    fn transfer_audit_uses_local_or_remote_hash_and_keeps_index() {
+        let payload = json!({
+            "ok": false,
+            "entry_count": 2,
+            "entries": [
+                {"index": 0, "op": "put", "sha256_local": "aa", "sha256_remote": "aa"},
+                {"index": 1, "op": "get", "sha256_local": null, "sha256_remote": "bb"},
+            ],
+        });
+        let (count, entries) = transfer_audit(&payload);
+        assert_eq!(count, Some(2));
+        let entries = entries.expect("结果里有 entries 就应生成审计条目");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].op, "put");
+        assert_eq!(entries[0].sha256.as_deref(), Some("aa"));
+        assert_eq!(entries[1].index, 1);
+        assert_eq!(entries[1].op, "get");
+        assert_eq!(entries[1].sha256.as_deref(), Some("bb"));
+
+        let (count, entries) = transfer_audit(&json!({"ok": false, "code": "bad_input"}));
+        assert_eq!(count, None);
+        assert!(entries.is_none());
+    }
+
+    #[test]
+    fn policy_rule_is_recorded_for_top_level_and_transfer_denials() {
+        assert_eq!(
+            policy_rule_of(
+                &json!({"ok": false, "code": "policy_denied", "rule": "redline:rm-root"})
+            ),
+            Some("redline:rm-root".to_string())
+        );
+        assert_eq!(
+            policy_rule_of(&json!({
+                "ok": false,
+                "entries": [{"index": 0, "ok": false, "error_code": "policy_denied"}],
+            })),
+            Some("transfer:sandbox".to_string())
+        );
+        assert_eq!(policy_rule_of(&json!({"ok": true})), None);
     }
 }

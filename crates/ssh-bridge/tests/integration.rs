@@ -66,6 +66,8 @@ struct Mcp {
     /// 并发请求时先到达的响应，按 json-rpc id 暂存，稍后再取。
     pending: HashMap<u64, Value>,
     work_dir: PathBuf,
+    /// 子进程的审计文件位置（经 SSH_BRIDGE_AUDIT 注入临时目录，不污染 home）。
+    audit_path: PathBuf,
     /// 靶机连接串行槽，随 MCP 进程一起释放。
     _network: MutexGuard<'static, ()>,
 }
@@ -90,6 +92,25 @@ impl Mcp {
         known_hosts_entry: Option<&str>,
         policy_config: Option<&str>,
     ) -> Self {
+        Self::start_full(password, known_hosts_entry, policy_config, None)
+    }
+
+    /// 用自定义审计路径启动（验证写失败不阻断调用）。
+    fn start_with_audit(password: &str, audit_path: PathBuf) -> Self {
+        Self::start_full(password, None, None, Some(audit_path))
+    }
+
+    /// 审计文件固定落在工作目录里，避免用例写到用户 home。
+    fn audit_path(&self) -> &std::path::Path {
+        &self.audit_path
+    }
+
+    fn start_full(
+        password: &str,
+        known_hosts_entry: Option<&str>,
+        policy_config: Option<&str>,
+        audit_path: Option<PathBuf>,
+    ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
             "ssh-bridge-mcp-{}-{}",
@@ -97,6 +118,7 @@ impl Mcp {
             NEXT_DIR.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&work_dir).expect("创建测试临时目录");
+        let audit_path = audit_path.unwrap_or_else(|| work_dir.join("audit.jsonl"));
         let known_hosts = work_dir.join("ssh_bridge_known_hosts");
         if let Some(entry) = known_hosts_entry {
             std::fs::write(&known_hosts, entry).expect("预置 known_hosts");
@@ -123,6 +145,7 @@ impl Mcp {
             .env("SSH_BRIDGE_KNOWN_HOSTS", &known_hosts)
             .env("SSH_BRIDGE_SSH_CONFIG", &ssh_config)
             .env("SSH_BRIDGE_CONFIG", &policy_config_path)
+            .env("SSH_BRIDGE_AUDIT", &audit_path)
             .env(
                 "SSH_BRIDGE_LOCAL_CONFIG",
                 work_dir.join("credentials_missing.toml"),
@@ -155,6 +178,7 @@ impl Mcp {
             next_id: 1,
             pending: HashMap::new(),
             work_dir,
+            audit_path,
             _network: network,
         }
     }
@@ -2708,6 +2732,240 @@ fn transfer_size_limits_report_actual_bytes() {
     );
 
     let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+/// 读取审计文件并逐行解析；任何一行不合法都算缺陷。
+fn audit_lines(path: &std::path::Path) -> Vec<Value> {
+    let content = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("读取审计文件 {} 失败：{error}", path.display()));
+    content
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|error| panic!("审计行不是合法 JSON：{line}: {error}"))
+        })
+        .collect()
+}
+
+fn last_audit_line(path: &std::path::Path) -> Value {
+    audit_lines(path)
+        .pop()
+        .unwrap_or_else(|| panic!("审计文件 {} 没有记录", path.display()))
+}
+
+fn rotated_audit_path(path: &std::path::Path) -> PathBuf {
+    let mut text = path.as_os_str().to_os_string();
+    text.push(".1");
+    PathBuf::from(text)
+}
+
+/// 命令里用的路径文本：统一 `/`，与审计实现里的规范化一致（shell 也不会吃掉反斜杠）。
+fn audit_path_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn audit_records_one_complete_line_per_exec() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    // initialize / tools-list 不是工具调用，不产生审计行。
+    assert!(
+        !mcp.audit_path().exists(),
+        "握手阶段不应写审计文件：{}",
+        mcp.audit_path().display()
+    );
+
+    let host = target.spec();
+    let result = mcp.exec(&host, "echo audit-marker", Some(5000));
+    assert_ok(&result);
+
+    let audit = mcp.audit_path().to_path_buf();
+    let parsed = audit_lines(&audit);
+    assert_eq!(parsed.len(), 1, "一次 exec 应恰好一行审计");
+    let line = &parsed[0];
+    for field in [
+        "ts",
+        "tool",
+        "host",
+        "command",
+        "ok",
+        "result_bytes",
+        "duration_ms",
+    ] {
+        assert!(line.get(field).is_some(), "审计行缺少字段 {field}：{line}");
+    }
+    assert_eq!(line["tool"], "terminal_exec");
+    assert_eq!(line["host"], json!(host));
+    assert_eq!(line["command"], "echo audit-marker");
+    assert_eq!(line["terminal"], "main");
+    assert_eq!(line["ok"], true);
+    assert!(
+        line["result_bytes"].as_u64().unwrap_or(0) > 0,
+        "result_bytes 应记录结果大小：{line}"
+    );
+    assert!(line.get("error_code").is_none());
+    let ts = line["ts"].as_str().expect("ts 应是字符串");
+    assert!(
+        ts.len() >= 20 && ts.contains('T') && ts.ends_with('Z'),
+        "ts 应是 RFC3339 UTC：{ts}"
+    );
+    assert!(
+        line.get("policy_rule").is_none(),
+        "成功的调用不应带 policy_rule：{line}"
+    );
+
+    let second = mcp.exec(&host, "echo audit-marker-2", Some(5000));
+    assert_ok(&second);
+    assert_eq!(audit_lines(&audit).len(), 2, "每次调用都单独占一行");
+}
+
+#[test]
+fn audit_records_policy_denied_with_rule() {
+    // 策略判定发生在建连之前，用一个不会被连接的地址即可。
+    let mut mcp = Mcp::start("unused");
+    mcp.initialize();
+    let result = mcp.exec("nobody@127.0.0.1:1", "rm -rf /", Some(1000));
+    assert!(is_error(&result), "内置红线应拒绝：{result}");
+
+    let line = last_audit_line(mcp.audit_path());
+    assert_eq!(line["tool"], "terminal_exec");
+    assert_eq!(line["host"], "nobody@127.0.0.1:1");
+    assert_eq!(line["command"], "rm -rf /");
+    assert_eq!(line["ok"], false);
+    assert_eq!(line["error_code"], "policy_denied");
+    assert_eq!(line["policy_rule"], "redline:rm-root");
+}
+
+#[test]
+fn shell_write_to_audit_file_is_policy_denied() {
+    // 不建连：写审计文件在策略层就被拦下。
+    let mut mcp = Mcp::start("unused");
+    mcp.initialize();
+    let command = format!("echo x > '{}'", audit_path_text(mcp.audit_path()));
+    let result = mcp.exec("nobody@127.0.0.1:1", &command, Some(1000));
+    assert!(is_error(&result), "写审计文件应被拒绝：{result}");
+    let payload = structured(&result);
+    assert_eq!(payload["code"], "policy_denied");
+    assert_eq!(payload["rule"], "redline:audit-write");
+    assert_eq!(payload["executed"], false);
+
+    let line = last_audit_line(mcp.audit_path());
+    assert_eq!(line["error_code"], "policy_denied");
+    assert_eq!(line["policy_rule"], "redline:audit-write");
+    assert_eq!(line["command"], json!(command));
+    assert_eq!(line["ok"], false);
+}
+
+#[test]
+fn audit_transfer_records_entry_count_and_sha256() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = remote_scratch(&mcp);
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    let local = mcp.work_dir.join("audited-upload.txt");
+    let content = b"audit transfer payload\n";
+    std::fs::write(&local, content).expect("写本机待传文件");
+    let result = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "put", "local": local_text(&local), "remote": format!("{remote_dir}/audited.txt") },
+        ],
+    }));
+    assert_not_error(&result);
+    assert_ok(&result);
+
+    let line = last_audit_line(mcp.audit_path());
+    assert_eq!(line["tool"], "transfer");
+    assert_eq!(line["ok"], true);
+    assert_eq!(line["transfer_entry_count"], 1);
+    let entries = line["transfer_entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("传输审计应带 transfer_entries：{line}"));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["index"], 0);
+    assert_eq!(entries[0]["op"], "put");
+    assert_eq!(entries[0]["sha256"], sha256_hex(content));
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+#[test]
+fn audit_rotates_after_max_bytes_and_keeps_old_file() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    // max_bytes 从策略配置读；路径仍由 SSH_BRIDGE_AUDIT 指向临时目录。
+    let mut mcp = Mcp::start_with_policy(&target.password, Some("[audit]\nmax_bytes = 400\n"));
+    mcp.initialize();
+    let host = target.spec();
+    for index in 0..6 {
+        let result = mcp.exec(&host, &format!("echo rotate-{index}"), Some(5000));
+        assert_ok(&result);
+    }
+
+    let audit = mcp.audit_path().to_path_buf();
+    let rotated = rotated_audit_path(&audit);
+    assert!(
+        rotated.exists(),
+        "超过 max_bytes 后应生成 {}",
+        rotated.display()
+    );
+    let current = audit_lines(&audit);
+    let old = audit_lines(&rotated);
+    assert!(!current.is_empty(), "当前审计文件不应为空");
+    assert!(!old.is_empty(), "旧审计文件应保留且可读");
+    assert!(
+        std::fs::metadata(&rotated)
+            .map(|meta| meta.len())
+            .unwrap_or(u64::MAX)
+            <= 400,
+        "轮转出去的旧文件不应超过阈值"
+    );
+    assert_eq!(
+        current.last().and_then(|line| line["command"].as_str()),
+        Some("echo rotate-5"),
+        "最新一行应留在当前文件"
+    );
+    for line in old.iter().chain(current.iter()) {
+        assert_eq!(line["tool"], "terminal_exec");
+    }
+}
+
+#[test]
+fn audit_write_failure_is_visible_but_does_not_fail_the_call() {
+    // 把审计路径的父级做成普通文件，模拟无法创建目录/写入。
+    let blocker = std::env::temp_dir().join(format!(
+        "ssh-bridge-audit-blocker-{}-{}",
+        std::process::id(),
+        NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&blocker, b"not a directory").expect("写审计占位文件");
+    let mut mcp = Mcp::start_with_audit("unused", blocker.join("audit.jsonl"));
+    mcp.initialize();
+
+    let result = mcp.exec("nobody@127.0.0.1:1", "rm -rf /", Some(1000));
+    assert!(is_error(&result), "调用本身仍按策略拒绝：{result}");
+    let payload = structured(&result);
+    assert_eq!(payload["code"], "policy_denied");
+    assert!(
+        payload["audit_warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("审计写入失败"),
+        "写失败必须显式提示：{payload}"
+    );
+    assert_eq!(payload["audit_write_failures"], 1);
+
+    let _ = std::fs::remove_file(&blocker);
 }
 
 /// 在靶机（WSL 里的 systemd 服务）上执行一条 sshd 控制命令。
