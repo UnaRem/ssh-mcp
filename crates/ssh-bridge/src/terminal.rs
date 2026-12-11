@@ -9,12 +9,16 @@
 //! tokio Mutex 串行化同一终端的命令，不同终端各走各的通道，互不阻塞。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::Duration;
 
+use regex::Regex;
 use russh::client::Msg;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
@@ -35,6 +39,14 @@ pub const MAX_STREAM_BYTES: usize = 256 * 1024;
 pub const DEFAULT_SCREEN_LINES: usize = 100;
 /// 读屏单次可请求的行数上限；更大值只截断不拒绝。
 pub const MAX_SCREEN_LINES_RETURN: usize = 1_000;
+/// `terminal_wait` 默认等待上限；与单条命令的 5 秒执行上限解耦。
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30_000;
+/// `terminal_wait` 的硬上限；更大的请求只截断并回报。
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+/// `kind=idle` 默认要求连续无新输出的时长。
+pub const DEFAULT_QUIET_MS: u64 = 500;
+/// `kind=idle` 的静默窗口硬上限。
+pub const MAX_QUIET_MS: u64 = 5_000;
 /// 打开远端 shell 并收到首个哨兵的等待上限。
 const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const SENTINEL_TAG: &[u8] = b"\x01MCPEND\x01";
@@ -133,6 +145,57 @@ pub struct ScreenReading {
     pub line_count: usize,
 }
 
+/// `terminal_wait` 的等待条件。正则已由调用方编译好，避免每次等待重复编译。
+pub enum WaitCondition {
+    /// 调用之后新增的屏幕行命中该正则。
+    Pattern(Regex),
+    /// 当前 RUNNING 的命令结束，终端回到 IDLE。
+    Exit,
+    /// 终端处于 IDLE，且连续 `quiet` 无新输出。
+    Idle,
+}
+
+impl WaitCondition {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pattern(_) => "pattern",
+            Self::Exit => "exit",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+/// 一次等待的完整请求；时长已由工具层按上限截断。
+pub struct WaitRequest {
+    pub condition: WaitCondition,
+    /// 仅 `Idle` 使用：要求连续静默的时长。
+    pub quiet: Duration,
+    pub timeout: Duration,
+}
+
+/// 命中的屏幕行：行号与当时的可见文本。
+#[derive(Debug)]
+pub struct WaitMatch {
+    pub line: u64,
+    pub text: String,
+}
+
+/// 一次等待的结果。超时不是错误，而是 `timed_out=true`。
+#[derive(Debug)]
+pub struct WaitResult {
+    pub terminal: String,
+    pub kind: &'static str,
+    pub timed_out: bool,
+    /// `pattern` 命中时是命中行的序号；其它情况是返回时刻的屏幕游标。
+    pub cursor: u64,
+    pub total_lines: u64,
+    pub state: &'static str,
+    pub last_exit_code: Option<i32>,
+    pub elapsed_ms: u128,
+    /// `pattern` 的命中行；超时则为空。
+    pub matches: Vec<WaitMatch>,
+}
+
 /// 终端池：`(host, terminal_id)` 两级键。
 #[derive(Clone)]
 pub struct TerminalPool {
@@ -183,38 +246,56 @@ impl TerminalPool {
         timeout: std::time::Duration,
     ) -> Result<ExecOutcome, ToolError> {
         let host = self.host(target).await;
-        let (terminal, created_via) = {
-            let mut state = host.state.lock().await;
-            let id = terminal.unwrap_or(DEFAULT_TERMINAL);
-            match state.terminals.get(id).cloned() {
-                Some(terminal) => (terminal, None),
-                None if id == DEFAULT_TERMINAL => {
-                    let terminal = Terminal::spawn(
-                        DEFAULT_TERMINAL.to_string(),
-                        None,
-                        host.target.clone(),
-                        &self.inner.ssh,
-                    )
-                    .await?;
-                    let kind = terminal.created_via;
-                    state
-                        .terminals
-                        .insert(DEFAULT_TERMINAL.to_string(), terminal.clone());
-                    (terminal, Some(kind))
-                }
-                None => {
-                    return Err(ToolError::UnknownTerminal {
-                        host: target.key(),
-                        terminal: id.to_string(),
-                        terminals: state.infos().iter().map(TerminalInfo::to_json).collect(),
-                    });
-                }
-            }
-        };
+        let (terminal, created_via) = self.acquire(&host, terminal).await?;
 
         let mut outcome = terminal.execute(command, timeout).await?;
         outcome.connection = created_via.unwrap_or(ConnectionKind::Reused);
         Ok(outcome)
+    }
+
+    /// 在服务端等待一个条件成立；等待期间不占模型轮次，也不阻塞其它终端。
+    /// 与执行一样，首次用到默认终端时惰性创建它，这样等待期间新增的行也能被观察到。
+    pub async fn wait(
+        &self,
+        target: &Target,
+        terminal: Option<&str>,
+        request: WaitRequest,
+    ) -> Result<WaitResult, ToolError> {
+        let host = self.host(target).await;
+        let (terminal, _) = self.acquire(&host, terminal).await?;
+        terminal.wait(request).await
+    }
+
+    /// 取一个终端；默认终端不存在时惰性创建。返回新建时使用的连接种类。
+    async fn acquire(
+        &self,
+        host: &Arc<HostTerminals>,
+        terminal: Option<&str>,
+    ) -> Result<(Arc<Terminal>, Option<ConnectionKind>), ToolError> {
+        let mut state = host.state.lock().await;
+        let id = terminal.unwrap_or(DEFAULT_TERMINAL);
+        if let Some(existing) = state.terminals.get(id).cloned() {
+            return Ok((existing, None));
+        }
+        if id != DEFAULT_TERMINAL {
+            return Err(ToolError::UnknownTerminal {
+                host: host.target.key(),
+                terminal: id.to_string(),
+                terminals: state.infos().iter().map(TerminalInfo::to_json).collect(),
+            });
+        }
+        let spawned = Terminal::spawn(
+            DEFAULT_TERMINAL.to_string(),
+            None,
+            host.target.clone(),
+            &self.inner.ssh,
+        )
+        .await?;
+        let kind = spawned.created_via;
+        state
+            .terminals
+            .insert(DEFAULT_TERMINAL.to_string(), spawned.clone());
+        Ok((spawned, Some(kind)))
     }
 
     /// 派生一个新终端；`terminal` 可显式指定 id，否则按 `term_02`、`term_03`… 递增。
@@ -381,6 +462,8 @@ struct Terminal {
     shared: Arc<StdMutex<Shared>>,
     /// 一把锁串行化同一终端的命令；不同终端各持一把，互不阻塞。
     core: Mutex<Core>,
+    /// 同一终端同一时刻只允许一个 `terminal_wait`。
+    waiting: Arc<AtomicBool>,
     /// 这个终端的通道建立时，SSH 连接是新建还是复用。
     created_via: ConnectionKind,
 }
@@ -405,6 +488,10 @@ struct Shared {
     death_reason: Option<String>,
     /// 当前在飞命令的 nonce；只有匹配它的哨兵才算帧。
     active_nonce: Option<String>,
+    /// 最近一次收到远端输出的时刻；`kind=idle` 用它判定静默窗口。
+    last_activity: Option<std::time::Instant>,
+    /// 新增屏幕行或状态变化时唤醒等待者；单等待者，`notify_one` 足够。
+    notify: Arc<Notify>,
 }
 
 impl Shared {
@@ -419,7 +506,15 @@ impl Shared {
             alive: true,
             death_reason: None,
             active_nonce: None,
+            last_activity: None,
+            notify: Arc::new(Notify::new()),
         }
+    }
+
+    /// 记录一次远端活动并唤醒等待者。读任务在每次交付数据后调用。
+    fn touch(&mut self) {
+        self.last_activity = Some(std::time::Instant::now());
+        self.notify.notify_one();
     }
 }
 
@@ -473,6 +568,7 @@ impl Terminal {
                 events: receiver,
                 reader: Some(reader),
             }),
+            waiting: Arc::new(AtomicBool::new(false)),
             created_via: connection,
         });
         if let Err(error) = terminal.start_shell().await {
@@ -619,6 +715,126 @@ impl Terminal {
         }
     }
 
+    /// 在服务端等待条件成立：不占模型轮次，也不阻塞同一连接上的其它终端。
+    /// 超时是数据；终端在等待中关闭或消失则返回工具错误，不会挂死。
+    async fn wait(&self, request: WaitRequest) -> Result<WaitResult, ToolError> {
+        // 单飞：第二个并发 wait 立即被拒，避免两个等待者抢同一条通知。
+        if self
+            .waiting
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(ToolError::BadInput(format!(
+                "终端 {} 已有一个 terminal_wait 在等待；同一终端同一时刻只允许一个 wait，请先取走它的结果或换一个终端",
+                self.id
+            )));
+        }
+        let _guard = WaitGuard(self.waiting.clone());
+
+        let started = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + request.timeout;
+        let kind = request.condition.as_str();
+        let WaitRequest {
+            condition,
+            quiet,
+            timeout: _,
+        } = request;
+        let start_cursor = lock_shared(&self.shared).screen.total_lines();
+        // 已结束行不可变，记录扫描位置后每条新行只检查一次；当前未结束行每次重查。
+        let mut scanned = start_cursor;
+
+        loop {
+            let (wake, quiet_remaining) = {
+                let shared = lock_shared(&self.shared);
+                if !shared.alive {
+                    let reason = shared
+                        .death_reason
+                        .clone()
+                        .unwrap_or_else(|| "远端 shell 已退出".to_string());
+                    return Err(ToolError::Internal(format!(
+                        "终端 {} 在等待期间已关闭（{reason}）；wait 已中止",
+                        self.id
+                    )));
+                }
+                match &condition {
+                    WaitCondition::Pattern(regex) => {
+                        if let Some(found) =
+                            find_match(&shared.screen, &mut scanned, start_cursor, regex)
+                        {
+                            return Ok(WaitResult {
+                                terminal: self.id.clone(),
+                                kind,
+                                timed_out: false,
+                                cursor: found.line,
+                                total_lines: shared.screen.total_lines(),
+                                state: shared.state.as_str(),
+                                last_exit_code: shared.last_exit_code,
+                                elapsed_ms: started.elapsed().as_millis(),
+                                matches: vec![found],
+                            });
+                        }
+                    }
+                    WaitCondition::Exit if shared.state == TerminalState::Idle => {
+                        return Ok(self.wait_result(&shared, kind, false, started, Vec::new()));
+                    }
+                    WaitCondition::Idle if shared.state == TerminalState::Idle => {
+                        let elapsed = shared
+                            .last_activity
+                            .map(|last| last.elapsed())
+                            .unwrap_or(quiet);
+                        if elapsed >= quiet {
+                            return Ok(self.wait_result(&shared, kind, false, started, Vec::new()));
+                        }
+                    }
+                    _ => {}
+                }
+                // 静默窗口到点也要自己醒来复查，不能只依赖新通知。
+                let quiet_remaining = match (&condition, shared.state, shared.last_activity) {
+                    (WaitCondition::Idle, TerminalState::Idle, Some(last)) => {
+                        Some(quiet.saturating_sub(last.elapsed()))
+                    }
+                    _ => None,
+                };
+                (shared.notify.clone(), quiet_remaining)
+            };
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let shared = lock_shared(&self.shared);
+                return Ok(self.wait_result(&shared, kind, true, started, Vec::new()));
+            }
+            let mut remaining = deadline.saturating_duration_since(now);
+            if let Some(quiet_left) = quiet_remaining {
+                remaining = remaining.min(quiet_left);
+            }
+            // 有新增行、状态变化或静默窗口到点任一发生即返回，再循环复查。
+            let _ = tokio::time::timeout(remaining, wake.notified()).await;
+        }
+    }
+
+    /// 以当前共享状态组装一次等待结果；`pattern` 命中时另行走带匹配的分支。
+    fn wait_result(
+        &self,
+        shared: &Shared,
+        kind: &'static str,
+        timed_out: bool,
+        started: std::time::Instant,
+        matches: Vec<WaitMatch>,
+    ) -> WaitResult {
+        let total_lines = shared.screen.total_lines();
+        WaitResult {
+            terminal: self.id.clone(),
+            kind,
+            timed_out,
+            cursor: total_lines,
+            total_lines,
+            state: shared.state.as_str(),
+            last_exit_code: shared.last_exit_code,
+            elapsed_ms: started.elapsed().as_millis(),
+            matches,
+        }
+    }
+
     /// 读取可见屏幕的末尾或增量视图。
     fn screen(&self, since: Option<u64>, lines: usize) -> ScreenReading {
         let shared = lock_shared(&self.shared);
@@ -635,6 +851,13 @@ impl Terminal {
 
     /// 让远端 shell 正常退出，并停掉读任务。
     async fn close(&self) {
+        // 先让可能在等待的 `terminal_wait` 看到终止并退出，而不是等到自己的超时。
+        {
+            let mut shared = lock_shared(&self.shared);
+            shared.alive = false;
+            shared.death_reason = Some("终端已关闭".to_string());
+            shared.notify.notify_one();
+        }
         let mut core = self.core.lock().await;
         if let Some(writer) = core.writer.as_ref() {
             let _ = writer.data_bytes(b"exit\n".to_vec()).await;
@@ -660,6 +883,39 @@ impl Terminal {
             let _ = reader.await;
         }
     }
+}
+
+/// 释放「该终端正在等待」的标记；正常返回、超时与错误路径都会经过 Drop。
+struct WaitGuard(Arc<AtomicBool>);
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 在调用之后新增的行里找第一处匹配。`scanned` 记住已检查的已结束行，避免重复扫描。
+fn find_match(
+    screen: &ScreenBuffer,
+    scanned: &mut u64,
+    start_cursor: u64,
+    regex: &Regex,
+) -> Option<WaitMatch> {
+    for (seq, chars) in screen.committed_since(*scanned) {
+        *scanned = seq;
+        let text: String = chars.iter().collect();
+        if regex.is_match(&text) {
+            return Some(WaitMatch { line: seq, text });
+        }
+    }
+    let (seq, chars) = screen.current_line()?;
+    if seq <= start_cursor {
+        return None;
+    }
+    let text: String = chars.iter().collect();
+    regex
+        .is_match(&text)
+        .then_some(WaitMatch { line: seq, text })
 }
 
 /// 等待当前 nonce 的哨兵帧。旧帧（超时后被放弃的命令）直接跳过。
@@ -712,6 +968,9 @@ async fn reader_loop(
             ChannelMsg::Data { data } => {
                 let mut shared = lock_shared(&shared);
                 feed_stdout(&mut shared, &mut pending, data.as_ref(), &mut buffered);
+                if !data.is_empty() {
+                    shared.touch();
+                }
                 drop(shared);
                 for event in buffered.drain(..) {
                     let _ = events.send(event);
@@ -719,8 +978,11 @@ async fn reader_loop(
             }
             ChannelMsg::ExtendedData { data, .. } => {
                 let mut shared = lock_shared(&shared);
-                shared.stderr.push_bytes(data.as_ref());
-                shared.screen.push_bytes(data.as_ref());
+                if !data.is_empty() {
+                    shared.stderr.push_bytes(data.as_ref());
+                    shared.screen.push_bytes(data.as_ref());
+                    shared.touch();
+                }
             }
             ChannelMsg::ExitStatus {
                 exit_status: status,
@@ -749,6 +1011,8 @@ async fn reader_loop(
             shared.last_exit_code = Some(status);
         }
         shared.death_reason = Some(reason);
+        // 终止也是状态变化：唤醒正在等待 exit / idle / pattern 的调用方。
+        shared.notify.notify_one();
     }
     let _ = events.send(ReaderEvent::Closed);
 }
@@ -1232,6 +1496,42 @@ mod tests {
         let collected = limited.collect(0, limited.next_seq());
         assert!(collected.truncated);
         assert_eq!(collected.bytes, MAX_STREAM_BYTES + 11);
+    }
+
+    #[test]
+    fn wait_pattern_only_scans_lines_after_start_cursor() {
+        let mut screen = ScreenBuffer::new();
+        screen.push_bytes(b"OLD READY\n");
+        let start = screen.total_lines();
+        screen.push_bytes(b"NEW READY\n");
+        let regex = Regex::new("READY").expect("regex 可编译");
+        let mut scanned = start;
+        let hit = find_match(&screen, &mut scanned, start, &regex).expect("新增行应命中");
+        assert_eq!(hit.line, 2);
+        assert_eq!(hit.text, "NEW READY");
+        assert_eq!(scanned, 2);
+    }
+
+    #[test]
+    fn wait_pattern_rechecks_growing_current_line_but_not_old_lines() {
+        let mut screen = ScreenBuffer::new();
+        screen.push_bytes(b"READY\n");
+        let start = screen.total_lines();
+        let regex = Regex::new("READY").expect("regex 可编译");
+        let mut scanned = start;
+        assert!(
+            find_match(&screen, &mut scanned, start, &regex).is_none(),
+            "调用前已有的行不算命中"
+        );
+        screen.push_bytes(b"partial...");
+        assert!(
+            find_match(&screen, &mut scanned, start, &regex).is_none(),
+            "尚未完成的当前行不命中也不推进扫描位置"
+        );
+        screen.push_bytes(b"READY");
+        let hit = find_match(&screen, &mut scanned, start, &regex).expect("当前行增长后应命中");
+        assert_eq!(hit.line, 2);
+        assert_eq!(hit.text, "partial...READY");
     }
 
     #[test]

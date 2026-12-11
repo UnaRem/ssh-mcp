@@ -196,6 +196,25 @@ impl ScreenBuffer {
         }
     }
 
+    /// 屏幕累计创建过的行数（含尚未换行结束的当前行），也就是当前游标。
+    pub fn total_lines(&self) -> u64 {
+        self.total_lines
+    }
+
+    /// 等待原语用：按行号递增遍历序号大于 `since` 的**已结束**行。
+    /// 已结束行的内容不会再变，调用方可以推进一个检查位置避免重复扫描。
+    pub fn committed_since(&self, since: u64) -> impl Iterator<Item = (u64, &[char])> {
+        self.lines
+            .iter()
+            .filter(move |line| line.seq > since)
+            .map(|line| (line.seq, line.chars.as_slice()))
+    }
+
+    /// 等待原语用：尚未换行结束的当前行；内容会随输出继续变化，需重复检查。
+    pub fn current_line(&self) -> Option<(u64, &[char])> {
+        self.current_seq.map(|seq| (seq, self.current.as_slice()))
+    }
+
     fn push_str(&mut self, text: &str) {
         for ch in text.chars() {
             self.push_char(ch);

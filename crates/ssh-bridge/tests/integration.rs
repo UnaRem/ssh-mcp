@@ -1,8 +1,9 @@
-//! 通过真实 MCP stdio 接缝验证 `terminal_exec`。
+//! 通过真实 MCP stdio 接缝验证 `terminal_exec`、`terminal_screen` 与 `terminal_wait`。
 //!
 //! 集成用例需要靶机环境变量；缺省时整组打印说明并跳过，契约用例不依赖网络。
 //! 每次启动一个独立的桥进程，并把它指向隔离的 known_hosts / ssh config 文件。
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -62,6 +63,8 @@ struct Mcp {
     stdin: ChildStdin,
     lines: Receiver<String>,
     next_id: u64,
+    /// 并发请求时先到达的响应，按 json-rpc id 暂存，稍后再取。
+    pending: HashMap<u64, Value>,
     work_dir: PathBuf,
     /// 靶机连接串行槽，随 MCP 进程一起释放。
     _network: MutexGuard<'static, ()>,
@@ -117,6 +120,7 @@ impl Mcp {
             stdin,
             lines,
             next_id: 1,
+            pending: HashMap::new(),
             work_dir,
             _network: network,
         }
@@ -222,7 +226,55 @@ impl Mcp {
         self.call("terminal_screen", arguments)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    /// 调 `terminal_wait`；不带的参数就不出现在请求里。
+    fn wait(
+        &mut self,
+        host: &str,
+        terminal: Option<&str>,
+        kind: &str,
+        arg: Option<&str>,
+        quiet_ms: Option<u64>,
+        timeout_ms: Option<u64>,
+    ) -> Value {
+        let id = self.send_wait(host, terminal, kind, arg, quiet_ms, timeout_ms);
+        self.await_call(id)
+    }
+
+    /// 发出一次 `terminal_wait` 但不等待响应，用于并发场景。
+    fn send_wait(
+        &mut self,
+        host: &str,
+        terminal: Option<&str>,
+        kind: &str,
+        arg: Option<&str>,
+        quiet_ms: Option<u64>,
+        timeout_ms: Option<u64>,
+    ) -> u64 {
+        let mut arguments = json!({ "host": host, "kind": kind });
+        if let Some(terminal) = terminal {
+            arguments["terminal"] = json!(terminal);
+        }
+        if let Some(arg) = arg {
+            arguments["arg"] = json!(arg);
+        }
+        if let Some(quiet_ms) = quiet_ms {
+            arguments["quiet_ms"] = json!(quiet_ms);
+        }
+        if let Some(timeout_ms) = timeout_ms {
+            arguments["timeout_ms"] = json!(timeout_ms);
+        }
+        self.send_call("terminal_wait", arguments)
+    }
+
+    /// 发出一次工具调用但不等待响应；响应由 `await_response` 取。
+    fn send_call(&mut self, name: &str, arguments: Value) -> u64 {
+        self.send_request(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
+    }
+
+    fn send_request(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let message = json!({
@@ -233,17 +285,43 @@ impl Mcp {
         });
         writeln!(self.stdin, "{message}").expect("写入 MCP 请求");
         self.stdin.flush().expect("刷新 MCP stdin");
+        id
+    }
 
+    /// 取指定 id 的响应；中间先到的其它响应暂存，之后按 id 取回。
+    fn await_response(&mut self, id: u64) -> Value {
+        if let Some(value) = self.pending.remove(&id) {
+            return value;
+        }
         loop {
             let line = self
                 .lines
                 .recv_timeout(Duration::from_secs(60))
-                .unwrap_or_else(|error| panic!("等待 {method} 响应超时：{error}"));
+                .unwrap_or_else(|error| panic!("等待 id={id} 的响应超时：{error}"));
             let value: Value = serde_json::from_str(&line).expect("MCP 输出不是合法 JSON");
-            if value.get("id").and_then(Value::as_u64) == Some(id) {
-                return value;
+            match value.get("id").and_then(Value::as_u64) {
+                Some(other) if other == id => return value,
+                Some(other) => {
+                    self.pending.insert(other, value);
+                }
+                // 通知（如日志）没有 id，忽略。
+                None => {}
             }
         }
+    }
+
+    /// 取指定工具调用的 `result` 字段；协议层错误直接暴露。
+    fn await_call(&mut self, id: u64) -> Value {
+        let response = self.await_response(id);
+        response
+            .get("result")
+            .cloned()
+            .unwrap_or_else(|| panic!("tools/call 返回协议错误：{response}"))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params);
+        self.await_response(id)
     }
 
     fn notify(&mut self, method: &str, params: Value) {
@@ -296,7 +374,12 @@ fn tool_contract_is_served_over_stdio() {
     names.sort_unstable();
     assert_eq!(
         names,
-        ["terminal", "terminal_exec", "terminal_screen"],
+        [
+            "terminal",
+            "terminal_exec",
+            "terminal_screen",
+            "terminal_wait"
+        ],
         "工具名集合被锁死"
     );
 
@@ -381,6 +464,45 @@ fn tool_contract_is_served_over_stdio() {
         Some(&Value::Bool(false)),
         "未知参数必须在 schema 层被拒绝"
     );
+
+    let wait = tool_by_name(tools, "terminal_wait");
+    let schema = wait
+        .get("inputSchema")
+        .expect("terminal_wait 工具应带 inputSchema");
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("terminal_wait inputSchema 应有 properties");
+    let mut parameter_names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    parameter_names.sort_unstable();
+    assert_eq!(
+        parameter_names,
+        ["arg", "host", "kind", "quiet_ms", "terminal", "timeout_ms"]
+    );
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("terminal_wait inputSchema 应有 required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["host", "kind"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "未知参数必须在 schema 层被拒绝"
+    );
+    let kind = properties.get("kind").expect("terminal_wait 应有 kind");
+    let mut kinds: Vec<&str> = kind
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .expect("kind 应是 oneOf 枚举")
+        .iter()
+        .filter_map(|variant| variant.get("const").and_then(Value::as_str))
+        .collect();
+    kinds.sort_unstable();
+    assert_eq!(kinds, ["exit", "idle", "pattern"]);
 }
 
 fn tool_by_name<'a>(tools: &'a [Value], name: &str) -> &'a Value {
@@ -451,6 +573,20 @@ fn unknown_parameter_is_rejected_and_unknown_host_lists_aliases() {
         rejected.get("isError").and_then(Value::as_bool),
         Some(true),
         "terminal_screen 的未知参数必须被拒绝：{rejected}"
+    );
+
+    let rejected = mcp.call(
+        "terminal_wait",
+        json!({
+            "host": "127.0.0.1",
+            "kind": "idle",
+            "unexpected": true
+        }),
+    );
+    assert_eq!(
+        rejected.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "terminal_wait 的未知参数必须被拒绝：{rejected}"
     );
 }
 
@@ -1133,5 +1269,440 @@ fn screen_of_unknown_terminal_is_a_tool_error() {
     assert_eq!(
         structured(&ghost).get("code").and_then(Value::as_str),
         Some("unknown_terminal")
+    );
+}
+
+/// 从等待结果里取匹配数组。
+fn matches_of(result: &Value) -> &[Value] {
+    assert_not_error(result);
+    structured(result)
+        .get("matches")
+        .and_then(Value::as_array)
+        .expect("等待结果应带 matches")
+}
+
+#[test]
+fn wait_pattern_hits_line_from_command_that_outlived_exec_timeout() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    // 执行只等 800ms，命令在 2 秒后才打印 READY：超时后命令仍在跑。
+    let exec_started = Instant::now();
+    let queued = mcp.exec(
+        &host,
+        "printf 'phase-one\\n'; sleep 2; echo READY",
+        Some(800),
+    );
+    let exec_elapsed = exec_started.elapsed();
+    assert_not_error(&queued);
+    let payload = structured(&queued);
+    assert_eq!(payload.get("timed_out"), Some(&json!(true)));
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("RUNNING"),
+        "超时只表示桥停止等待：{payload}"
+    );
+    assert!(
+        exec_elapsed < Duration::from_secs(2),
+        "exec 应在 800ms 后返回，实际 {exec_elapsed:?}"
+    );
+
+    // 一次 wait 取代多轮轮询：命中 ~2 秒后才出现的 READY。
+    let wait_started = Instant::now();
+    let waited = mcp.wait(&host, None, "pattern", Some("^READY$"), None, Some(10_000));
+    let wait_elapsed = wait_started.elapsed();
+    assert_not_error(&waited);
+    let payload = structured(&waited);
+    assert_eq!(payload.get("kind").and_then(Value::as_str), Some("pattern"));
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(false)),
+        "命令结束前 READY 已出现，等待应命中：{payload}"
+    );
+    assert_eq!(payload.get("state").and_then(Value::as_str), Some("IDLE"));
+    let matches = matches_of(&waited);
+    assert_eq!(matches.len(), 1, "只返回第一处命中：{matches:?}");
+    let line = matches[0]
+        .get("line")
+        .and_then(Value::as_u64)
+        .expect("命中行应带行号");
+    assert_eq!(
+        matches[0].get("text").and_then(Value::as_str),
+        Some("READY"),
+        "命中行应带可见文本：{matches:?}"
+    );
+    assert_eq!(
+        payload.get("cursor").and_then(Value::as_u64),
+        Some(line),
+        "pattern 的 cursor 应停在命中行"
+    );
+    assert!(
+        wait_elapsed >= Duration::from_millis(500),
+        "wait 应真的等到 sleep 结束，而不是立即返回：{wait_elapsed:?}"
+    );
+    assert!(
+        wait_elapsed < Duration::from_secs(6),
+        "wait 应在 READY 出现后立即返回：{wait_elapsed:?}"
+    );
+}
+
+#[test]
+fn wait_pattern_ignores_lines_that_existed_before_the_call() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    assert_not_error(&mcp.exec(&host, "echo OLD_MARK", None));
+    let stale_started = Instant::now();
+    let stale = mcp.wait(&host, None, "pattern", Some("OLD_MARK"), None, Some(800));
+    let stale_elapsed = stale_started.elapsed();
+    assert_not_error(&stale);
+    let payload = structured(&stale);
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(true)),
+        "调用前就存在的行不算命中：{payload}"
+    );
+    assert!(matches_of(&stale).is_empty());
+    assert_eq!(payload.get("timeout_ms"), Some(&json!(800)));
+    assert!(
+        stale_elapsed >= Duration::from_millis(600),
+        "未命中应等满 800ms 再以数据返回：{stale_elapsed:?}"
+    );
+
+    // 同样的文本在调用之后再次出现时应当命中。
+    let queued = mcp.exec(&host, "sleep 0.5; echo OLD_MARK", Some(150));
+    assert_not_error(&queued);
+    assert_eq!(
+        structured(&queued).get("state").and_then(Value::as_str),
+        Some("RUNNING")
+    );
+    let fresh = mcp.wait(&host, None, "pattern", Some("OLD_MARK"), None, Some(10_000));
+    assert_not_error(&fresh);
+    let payload = structured(&fresh);
+    assert_eq!(payload.get("timed_out"), Some(&json!(false)));
+    let matches = matches_of(&fresh);
+    assert_eq!(matches.len(), 1, "新出现的那一行应命中：{matches:?}");
+    assert_eq!(
+        matches[0].get("text").and_then(Value::as_str),
+        Some("OLD_MARK")
+    );
+}
+
+#[test]
+fn wait_exit_returns_real_exit_code_and_is_immediate_when_idle() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let queued = mcp.exec(
+        &host,
+        "printf 'before-exit\\n'; sleep 0.7; false",
+        Some(250),
+    );
+    assert_not_error(&queued);
+    assert_eq!(
+        structured(&queued).get("state").and_then(Value::as_str),
+        Some("RUNNING"),
+        "命令应仍在跑：{queued}"
+    );
+
+    let waited = mcp.wait(&host, None, "exit", None, None, Some(10_000));
+    assert_not_error(&waited);
+    let payload = structured(&waited);
+    assert_eq!(payload.get("kind").and_then(Value::as_str), Some("exit"));
+    assert_eq!(payload.get("timed_out"), Some(&json!(false)));
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("IDLE"),
+        "exit 命中时终端应回到 IDLE：{payload}"
+    );
+    assert_eq!(
+        payload.get("last_exit_code"),
+        Some(&json!(1)),
+        "非 0 退出码应作为数据返回：{payload}"
+    );
+    assert!(
+        payload
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .is_some_and(|cursor| cursor > 0),
+        "exit 结果应带游标：{payload}"
+    );
+
+    // 终端本就 IDLE：立即返回，不等到 timeout。
+    let immediate_started = Instant::now();
+    let immediate = mcp.wait(&host, None, "exit", None, None, Some(5_000));
+    let immediate_elapsed = immediate_started.elapsed();
+    assert_not_error(&immediate);
+    let payload = structured(&immediate);
+    assert_eq!(payload.get("timed_out"), Some(&json!(false)));
+    assert_eq!(payload.get("last_exit_code"), Some(&json!(1)));
+    assert!(
+        immediate_elapsed < Duration::from_millis(1_500),
+        "IDLE 时的 exit 应立即返回：{immediate_elapsed:?}"
+    );
+}
+
+#[test]
+fn wait_idle_requires_idle_state_and_quiet_window() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let queued = mcp.exec(&host, "sleep 0.7; echo DONE", Some(250));
+    assert_not_error(&queued);
+    assert_eq!(
+        structured(&queued).get("state").and_then(Value::as_str),
+        Some("RUNNING")
+    );
+
+    let wait_started = Instant::now();
+    let waited = mcp.wait(&host, None, "idle", None, Some(200), Some(10_000));
+    let wait_elapsed = wait_started.elapsed();
+    assert_not_error(&waited);
+    let payload = structured(&waited);
+    assert_eq!(payload.get("kind").and_then(Value::as_str), Some("idle"));
+    assert_eq!(payload.get("timed_out"), Some(&json!(false)));
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("IDLE"),
+        "idle 命中时终端必须已空闲：{payload}"
+    );
+    assert_eq!(payload.get("quiet_ms"), Some(&json!(200)));
+    assert_eq!(payload.get("quiet_ms_requested"), Some(&json!(200)));
+    assert_eq!(payload.get("quiet_capped"), Some(&json!(false)));
+    assert!(
+        payload
+            .get("cursor")
+            .and_then(Value::as_u64)
+            .is_some_and(|cursor| cursor > 0),
+        "idle 结果应带当前游标：{payload}"
+    );
+    assert!(
+        wait_elapsed >= Duration::from_millis(300),
+        "命令还要数百毫秒才结束，再加 200ms 静默窗口：{wait_elapsed:?}"
+    );
+    assert!(
+        wait_elapsed < Duration::from_secs(5),
+        "命令结束后 wait 应很快返回：{wait_elapsed:?}"
+    );
+}
+
+#[test]
+fn wait_pattern_timeout_is_data_not_tool_error() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let started = Instant::now();
+    let waited = mcp.wait(
+        &host,
+        None,
+        "pattern",
+        Some("NEVER_APPEARS_5b0f"),
+        None,
+        Some(800),
+    );
+    let elapsed = started.elapsed();
+    assert_not_error(&waited);
+    let payload = structured(&waited);
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(true)),
+        "等不到不是工具错误：{payload}"
+    );
+    assert!(matches_of(&waited).is_empty());
+    assert_eq!(payload.get("timeout_ms"), Some(&json!(800)));
+    assert_eq!(payload.get("timeout_ms_requested"), Some(&json!(800)));
+    assert_eq!(payload.get("timeout_capped"), Some(&json!(false)));
+    assert!(payload.get("state").and_then(Value::as_str).is_some());
+    assert!(
+        payload.get("cursor").and_then(Value::as_u64).is_some(),
+        "超时结果应带截至当时的游标：{payload}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(600),
+        "应等满约 800ms：{elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "超时后应立即返回：{elapsed:?}"
+    );
+}
+
+#[test]
+fn wait_timeout_is_capped_and_reported() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    // 让 READY 在调用之后才出现，避免依赖旧行。
+    let queued = mcp.exec(&host, "sleep 0.5; echo CAPPED_READY", Some(150));
+    assert_not_error(&queued);
+    let waited = mcp.wait(
+        &host,
+        None,
+        "pattern",
+        Some("CAPPED_READY"),
+        None,
+        Some(200_000),
+    );
+    assert_not_error(&waited);
+    let payload = structured(&waited);
+    assert_eq!(payload.get("timed_out"), Some(&json!(false)));
+    assert_eq!(payload.get("timeout_ms"), Some(&json!(120_000)));
+    assert_eq!(payload.get("timeout_ms_requested"), Some(&json!(200_000)));
+    assert_eq!(payload.get("timeout_capped"), Some(&json!(true)));
+    assert_eq!(matches_of(&waited).len(), 1);
+}
+
+#[test]
+fn wait_on_one_terminal_does_not_block_another_terminal() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let waiting_terminal = created_id(&mcp.manage(&host, "create", None, None));
+    let other_terminal = created_id(&mcp.manage(&host, "create", None, None));
+
+    let wait_id = mcp.send_wait(
+        &host,
+        Some(&waiting_terminal),
+        "pattern",
+        Some("NEVER_APPEARS_5b0f"),
+        None,
+        Some(1_500),
+    );
+    // 给等待一个注册窗口，确保后面的执行发生在 wait 期间。
+    thread::sleep(Duration::from_millis(200));
+
+    let exec_started = Instant::now();
+    let executed = mcp.exec_on(&host, Some(&other_terminal), "printf 'from-b\\n'", None);
+    let exec_elapsed = exec_started.elapsed();
+    assert_not_error(&executed);
+    assert_eq!(stdout_of(&executed), "from-b\n");
+    assert!(
+        exec_elapsed < Duration::from_secs(1),
+        "另一个终端不应被 A 的等待阻塞：{exec_elapsed:?}"
+    );
+
+    let waited = mcp.await_call(wait_id);
+    assert_not_error(&waited);
+    assert_eq!(
+        structured(&waited).get("timed_out"),
+        Some(&json!(true)),
+        "A 的等待应照常超时：{waited}"
+    );
+}
+
+#[test]
+fn second_concurrent_wait_on_same_terminal_is_rejected() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let terminal = created_id(&mcp.manage(&host, "create", None, None));
+    let first_id = mcp.send_wait(
+        &host,
+        Some(&terminal),
+        "pattern",
+        Some("NEVER_APPEARS_5b0f"),
+        None,
+        Some(1_500),
+    );
+    thread::sleep(Duration::from_millis(200));
+
+    let second = mcp.wait(&host, Some(&terminal), "idle", None, Some(100), Some(1_500));
+    assert!(
+        is_error(&second),
+        "同一终端的第二个并发 wait 必须被拒：{second}"
+    );
+    let payload = structured(&second);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("bad_input"),
+        "拒绝原因应是 bad_input：{payload}"
+    );
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .expect("错误应带 message");
+    assert!(
+        message.contains("wait"),
+        "错误应说明已有 wait 在等待：{message}"
+    );
+
+    let first = mcp.await_call(first_id);
+    assert_not_error(&first);
+    assert_eq!(structured(&first).get("timed_out"), Some(&json!(true)));
+}
+
+#[test]
+fn closing_terminal_interrupts_pending_wait() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let terminal = created_id(&mcp.manage(&host, "create", None, None));
+    let wait_id = mcp.send_wait(
+        &host,
+        Some(&terminal),
+        "pattern",
+        Some("NEVER_APPEARS_5b0f"),
+        None,
+        Some(8_000),
+    );
+    thread::sleep(Duration::from_millis(200));
+
+    let close_started = Instant::now();
+    let closed = mcp.manage(&host, "close", None, Some(&terminal));
+    assert_ok(&closed);
+
+    let waited = mcp.await_call(wait_id);
+    let elapsed = close_started.elapsed();
+    assert!(
+        is_error(&waited),
+        "终端关闭后等待必须以工具错误结束：{waited}"
+    );
+    let code = structured(&waited)
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        code == "internal" || code == "unknown_terminal",
+        "错误码应是 internal 或 unknown_terminal：{code}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "关闭应立刻打断等待，而不是等到 8000ms 上限：{elapsed:?}"
     );
 }

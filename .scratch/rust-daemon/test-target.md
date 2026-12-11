@@ -28,9 +28,9 @@ wsl -d Ubuntu-24.04 -u root -- bash -lc '
 验证：`ss -ltnp` 看到 2222；Windows 侧 `Test-NetConnection 127.0.0.1 -Port 2222` 为 True
 （WSL2 的 localhost 转发把 WSL 里的监听映射到 Windows 回环）。
 
-注意：WSL 空闲后会挂起，第一次连接可能被拒（`os error 10061`）。跑集成测试前先用
-`wsl -d Ubuntu-24.04 -u root -- systemctl restart ssh` 唤醒并确认监听，否则测试会以 `connect_failed` 失败——
-这是靶机没起，不是被测代码的缺陷。
+注意：WSL 的 VM 在没有前台进程后约 8 秒自动关机，`127.0.0.1:2222` 的转发会随之消失，测试表现为
+`connect_failed` / `os error 10061`。跑测试前必须有一个长存进程占住 VM，例如后台执行
+`wsl -d Ubuntu-24.04 -- bash -lc 'exec sleep infinity'`，并确认端口可达。这是靶机环境问题，不是被测代码的缺陷。
 
 ## CI 对齐
 

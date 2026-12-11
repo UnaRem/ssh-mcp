@@ -1,11 +1,13 @@
 //! MCP 工具面：标准输入输出上的 JSON-RPC 服务。
 //!
-//! 当前暴露三个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）
-//! 与 `terminal_screen`（读取可见屏幕）。
+//! 当前暴露四个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）、
+//! `terminal_screen`（读取可见屏幕）与 `terminal_wait`（在服务端等待条件成立）。
 //! 命令失败、超时与截断都以结果字段表达，只有请求本身不成立时才返回工具错误。
 
 use std::sync::Arc;
 use std::time::Duration;
+
+use regex::Regex;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::CallToolResult;
@@ -20,7 +22,9 @@ use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
 use crate::ssh::SshPool;
 use crate::terminal::{
-    DEFAULT_SCREEN_LINES, MAX_SCREEN_LINES_RETURN, MAX_TIMEOUT_MS, TerminalInfo, TerminalPool,
+    DEFAULT_QUIET_MS, DEFAULT_SCREEN_LINES, DEFAULT_WAIT_TIMEOUT_MS, MAX_QUIET_MS,
+    MAX_SCREEN_LINES_RETURN, MAX_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, TerminalInfo, TerminalPool,
+    WaitCondition, WaitRequest,
 };
 
 /// `terminal_exec` 的参数。`deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
@@ -85,6 +89,41 @@ struct TerminalScreenParams {
     lines: Option<usize>,
 }
 
+/// `terminal_wait` 的等待条件；其它值在反序列化阶段就被拒绝。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum WaitKind {
+    /// 调用之后新增的屏幕行命中 `arg`（Rust regex）。
+    Pattern,
+    /// 当前 RUNNING 的命令结束，终端回到 IDLE。
+    Exit,
+    /// 终端 IDLE，且连续 `quiet_ms` 无新输出。
+    Idle,
+}
+
+/// `terminal_wait` 的参数：在服务端等待，不占模型轮次。
+/// 严格的 `deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("additionalProperties" = false))]
+struct TerminalWaitParams {
+    /// ~/.ssh/config 里的 Host 别名，或 user@host:port 形式的直接目标。
+    host: String,
+    /// 目标终端 id；省略时落到该主机的默认终端 `main`。
+    terminal: Option<String>,
+    /// 等待条件：pattern | exit | idle。
+    kind: WaitKind,
+    /// `kind=pattern` 的匹配表达式（Rust regex 语法），必填；exit / idle 不接受。
+    arg: Option<String>,
+    /// `kind=idle` 的静默窗口（毫秒），默认 500，上限 5000；超出只截断并回报。
+    #[schemars(range(min = 0, max = 5000))]
+    quiet_ms: Option<u64>,
+    /// 等待上限（毫秒），默认 30000，上限 120000；超出只截断并回报。
+    #[schemars(range(min = 1))]
+    timeout_ms: Option<u64>,
+}
+
 #[derive(Clone)]
 struct SshBridge {
     terminals: TerminalPool,
@@ -130,6 +169,20 @@ impl SshBridge {
         Parameters(params): Parameters<TerminalScreenParams>,
     ) -> Result<CallToolResult, CallToolResult> {
         match self.read_screen(params).await {
+            Ok(value) => Ok(structured_ok(value)),
+            Err(error) => Err(structured_error(&error)),
+        }
+    }
+
+    #[tool(
+        name = "terminal_wait",
+        description = "在服务端等待一个条件成立，命中即返回，等待期间不占模型轮次。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main（首次用到时惰性创建）。kind=pattern：arg 是 Rust regex，只在调用之后新增的屏幕可见行里匹配，命中返回该行的行号与文本，cursor 为命中行号；kind=exit：等当前 RUNNING 命令结束、终端回到 IDLE（本就 IDLE 时立即返回），返回 last_exit_code；kind=idle：等终端 IDLE 且连续 quiet_ms（默认 500，上限 5000）无新输出，返回当前 cursor。timeout_ms 默认 30000、上限 120000，超出只截断并通过 timeout_ms / timeout_ms_requested / timeout_capped 回报。超时是数据：timed_out=true 并返回截至当时的 cursor 与已产生的匹配情况，不是工具错误。等待不阻塞同一连接上的其他终端；同一终端同一时刻只允许一个 wait，第二个返回 bad_input。终端在等待中被关闭返回结构化错误。已知限制：Rust regex 无回溯、时间线性，但按行匹配大输出的成本随行数和行长增长；pattern 只能匹配仍留在屏幕环形缓冲（1 万行）内的新增行。Keywords: ssh, terminal, wait, pattern, exit, idle, timeout, poll"
+    )]
+    async fn terminal_wait(
+        &self,
+        Parameters(params): Parameters<TerminalWaitParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        match self.wait_for(params).await {
             Ok(value) => Ok(structured_ok(value)),
             Err(error) => Err(structured_error(&error)),
         }
@@ -280,6 +333,123 @@ impl SshBridge {
             "line_count": reading.line_count,
         }))
     }
+
+    /// 服务端等待：解析条件与上限，真正的等待在终端池里完成。
+    async fn wait_for(&self, params: TerminalWaitParams) -> Result<Value, ToolError> {
+        let requested = params.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS);
+        if requested == 0 {
+            return Err(ToolError::BadInput(
+                "timeout_ms 必须大于 0；默认 30000，上限 120000".to_string(),
+            ));
+        }
+        let timeout_ms = requested.min(MAX_WAIT_TIMEOUT_MS);
+        let timeout_capped = requested > MAX_WAIT_TIMEOUT_MS;
+
+        let (condition, quiet_ms, quiet_requested, quiet_capped) = match params.kind {
+            WaitKind::Pattern => {
+                if params.quiet_ms.is_some() {
+                    return Err(ToolError::BadInput(
+                        "quiet_ms 只对 kind=idle 有意义".to_string(),
+                    ));
+                }
+                let arg = params.arg.ok_or_else(|| {
+                    ToolError::BadInput(
+                        "kind=pattern 需要 arg（Rust regex 语法），例如 \"READY\" 或 \"(?i)error\""
+                            .to_string(),
+                    )
+                })?;
+                if arg.is_empty() {
+                    return Err(ToolError::BadInput(
+                        "kind=pattern 的 arg 不能为空；空表达式会匹配一切".to_string(),
+                    ));
+                }
+                let regex = Regex::new(&arg).map_err(|error| {
+                    ToolError::BadInput(format!("arg 不是合法的 Rust regex：{error}"))
+                })?;
+                (
+                    WaitCondition::Pattern(regex),
+                    DEFAULT_QUIET_MS,
+                    DEFAULT_QUIET_MS,
+                    false,
+                )
+            }
+            WaitKind::Exit => {
+                if params.arg.is_some() {
+                    return Err(ToolError::BadInput(
+                        "kind=exit 不接受 arg；它等当前命令结束".to_string(),
+                    ));
+                }
+                if params.quiet_ms.is_some() {
+                    return Err(ToolError::BadInput(
+                        "quiet_ms 只对 kind=idle 有意义".to_string(),
+                    ));
+                }
+                (
+                    WaitCondition::Exit,
+                    DEFAULT_QUIET_MS,
+                    DEFAULT_QUIET_MS,
+                    false,
+                )
+            }
+            WaitKind::Idle => {
+                if params.arg.is_some() {
+                    return Err(ToolError::BadInput(
+                        "kind=idle 不接受 arg；静默窗口用 quiet_ms 指定".to_string(),
+                    ));
+                }
+                let quiet_requested = params.quiet_ms.unwrap_or(DEFAULT_QUIET_MS);
+                let quiet = quiet_requested.min(MAX_QUIET_MS);
+                (
+                    WaitCondition::Idle,
+                    quiet,
+                    quiet_requested,
+                    quiet_requested > MAX_QUIET_MS,
+                )
+            }
+        };
+
+        let target = self.config.resolve(&params.host)?;
+        let outcome = self
+            .terminals
+            .wait(
+                &target,
+                params.terminal.as_deref(),
+                WaitRequest {
+                    condition,
+                    quiet: Duration::from_millis(quiet_ms),
+                    timeout: Duration::from_millis(timeout_ms),
+                },
+            )
+            .await?;
+
+        let mut payload = json!({
+            "ok": true,
+            "terminal": outcome.terminal,
+            "kind": outcome.kind,
+            "timed_out": outcome.timed_out,
+            "cursor": outcome.cursor,
+            "total_lines": outcome.total_lines,
+            "state": outcome.state,
+            "last_exit_code": outcome.last_exit_code,
+            "matches": outcome
+                .matches
+                .iter()
+                .map(|hit| json!({ "line": hit.line, "text": hit.text }))
+                .collect::<Vec<_>>(),
+            "timeout_ms": timeout_ms,
+            "timeout_ms_requested": requested,
+            "timeout_capped": timeout_capped,
+            "elapsed_ms": outcome.elapsed_ms as u64,
+        });
+        if matches!(params.kind, WaitKind::Idle)
+            && let Some(object) = payload.as_object_mut()
+        {
+            object.insert("quiet_ms".to_string(), json!(quiet_ms));
+            object.insert("quiet_ms_requested".to_string(), json!(quiet_requested));
+            object.insert("quiet_capped".to_string(), json!(quiet_capped));
+        }
+        Ok(payload)
+    }
 }
 
 fn terminal_created(info: &TerminalInfo, host: &str) -> Value {
@@ -367,7 +537,15 @@ mod tests {
         let tools = SshBridge::tool_router().list_all();
         let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["terminal", "terminal_exec", "terminal_screen"]);
+        assert_eq!(
+            names,
+            [
+                "terminal",
+                "terminal_exec",
+                "terminal_screen",
+                "terminal_wait"
+            ]
+        );
 
         let exec = tool_by_name("terminal_exec");
         assert_eq!(
@@ -404,6 +582,38 @@ mod tests {
             Some(&Value::Bool(false)),
             "未知参数必须在 schema 层被拒绝"
         );
+
+        let wait = tool_by_name("terminal_wait");
+        assert_eq!(
+            parameter_names(&wait),
+            ["arg", "host", "kind", "quiet_ms", "terminal", "timeout_ms"]
+        );
+        assert_eq!(required_names(&wait), ["host", "kind"]);
+        assert_eq!(
+            wait.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "未知参数必须在 schema 层被拒绝"
+        );
+    }
+
+    #[test]
+    fn wait_kind_enum_is_locked() {
+        let tool = tool_by_name("terminal_wait");
+        let kind = tool
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get("kind"))
+            .expect("terminal_wait 应有 kind");
+        let allowed = kind
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .expect("kind 应是 oneOf 枚举");
+        let mut values: Vec<&str> = allowed
+            .iter()
+            .filter_map(|variant| variant.get("const").and_then(Value::as_str))
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, ["exit", "idle", "pattern"]);
     }
 
     #[test]
@@ -468,5 +678,23 @@ mod tests {
             error.to_string().contains("unknown field"),
             "错误应明确指出未知字段：{error}"
         );
+
+        let error = serde_json::from_value::<TerminalWaitParams>(json!({
+            "host": "example",
+            "kind": "pattern",
+            "arg": "READY",
+            "unexpected": true,
+        }))
+        .expect_err("terminal_wait 的未知参数必须反序列化失败");
+        assert!(
+            error.to_string().contains("unknown field"),
+            "错误应明确指出未知字段：{error}"
+        );
+
+        serde_json::from_value::<TerminalWaitParams>(json!({
+            "host": "example",
+            "kind": "forever",
+        }))
+        .expect_err("未知 kind 必须反序列化失败");
     }
 }
