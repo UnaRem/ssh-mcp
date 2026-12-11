@@ -4169,9 +4169,10 @@ impl Drop for WsClient {
     }
 }
 
-/// 端口被占用时进程必须以非零退出码失败，并在 stderr 指明地址与端口，不能静默降级。
+/// 端口被占用时 MCP 仍须可用：观察页是可选项，只警告、不阻断工具面。
+/// （多个 agent 各自拉起一个 MCP 进程是常态，先绑到端口的那个提供页面。）
 #[test]
-fn web_port_in_use_fails_startup_with_readable_stderr() {
+fn web_port_in_use_warns_but_keeps_mcp_alive() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("占用一个端口");
     let port = occupied.local_addr().expect("读取端口").port();
     let work_dir = std::env::temp_dir().join(format!(
@@ -4192,23 +4193,40 @@ fn web_port_in_use_fails_startup_with_readable_stderr() {
         )
         .env("SSH_BRIDGE_WEB_BIND", "127.0.0.1")
         .env("SSH_BRIDGE_WEB_PORT", port.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("启动 ssh-bridge 子进程");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("等待子进程状态") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            panic!("端口被占用时进程应在 10 秒内退出");
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
+    let mut stdin = child.stdin.take().expect("取到子进程 stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("取到子进程 stdout"));
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "port-conflict", "version": "0"}
+            }
+        })
+    )
+    .expect("写入 initialize");
+    stdin.flush().expect("刷新 stdin");
+
+    let mut line = String::new();
+    stdout.read_line(&mut line).expect("读取 initialize 响应");
+    assert!(
+        line.contains("\"id\":1"),
+        "端口被占用时 MCP 仍应响应 initialize：{line}"
+    );
+
+    drop(stdin);
+    let status = child.wait().expect("等待子进程退出");
     let mut stderr = String::new();
     child
         .stderr
@@ -4217,11 +4235,11 @@ fn web_port_in_use_fails_startup_with_readable_stderr() {
         .read_to_string(&mut stderr)
         .expect("读取子进程 stderr");
 
-    assert!(!status.success(), "端口被占用时必须非零退出：{status}");
-    let expected = format!("{port}");
+    assert!(status.success(), "观察页绑不上不应让进程失败：{status}");
+    let expected = port.to_string();
     assert!(
-        stderr.contains("127.0.0.1") && stderr.contains(&expected),
-        "stderr 应指明监听地址与端口 {expected}：{stderr}"
+        stderr.contains("无法监听") && stderr.contains(&expected),
+        "stderr 应说明观察页未启动及端口 {expected}：{stderr}"
     );
     drop(occupied);
 }

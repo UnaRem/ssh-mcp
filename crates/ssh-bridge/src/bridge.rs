@@ -913,7 +913,15 @@ pub async fn serve_stdio(host_key_policy: HostKeyPolicy) -> Result<(), String> {
         Ok(policy) => policy.web().clone(),
         Err(_) => WebConfig::default().with_env()?,
     };
-    let _web = web::start(&web_config, bridge.terminals.observer()).await?;
+    // 观察页是可选能力：端口被别的实例占住（多个 agent 各起一个 MCP 进程是常态）时
+    // 只警告、不阻断 MCP——否则后启动的客户端会拿不到任何工具。
+    let _web = match web::start(&web_config, bridge.terminals.observer()).await {
+        Ok(server) => server,
+        Err(message) => {
+            eprintln!("警告：{message}；本次不提供 Web 观察页，MCP 继续运行。");
+            None
+        }
+    };
     let service = bridge
         .serve(stdio())
         .await

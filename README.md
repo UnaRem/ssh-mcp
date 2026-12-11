@@ -114,6 +114,7 @@ allow_sudo_injection = true    # 默认 false
 ## 观察与接管
 
 - 观察页：`http://127.0.0.1:9527/`，多终端 Tab、只读、随时接入补历史。
+- 多个 MCP 进程同时启动时，只有先绑到端口的实例提供页面；其余在 stderr 警告后继续提供 MCP 工具。
 - 接管：页面按终端粒度锁定，锁定期间模型指令返回 `locked_by_human`，键盘直通；交还即恢复。
 - CDP（`[web] cdp = true`）：`ws://127.0.0.1:9527/cdp`，JSON-RPC 2.0：
 
