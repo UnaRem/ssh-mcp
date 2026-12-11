@@ -428,8 +428,10 @@ impl PolicyConfig {
             None => ScrollbackSettings::default(),
         };
         let web = match raw.web {
-            Some(raw) => WebConfig::from_section(raw.enabled, raw.bind.as_deref(), raw.port)
-                .map_err(|message| format!("[web] 段无法使用：{message}"))?,
+            Some(raw) => {
+                WebConfig::from_section(raw.enabled, raw.bind.as_deref(), raw.port, raw.cdp)
+                    .map_err(|message| format!("[web] 段无法使用：{message}"))?
+            }
             None => WebConfig::default(),
         };
 
@@ -785,6 +787,7 @@ struct RawWeb {
     enabled: Option<bool>,
     bind: Option<String>,
     port: Option<u16>,
+    cdp: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3329,13 +3332,16 @@ command = "ls"
         assert!(defaults.web().enabled);
         assert_eq!(defaults.web().bind, "127.0.0.1");
         assert_eq!(defaults.web().port, 9527);
+        assert!(!defaults.web().cdp, "CDP 默认关闭");
 
-        let config =
-            PolicyConfig::parse("[web]\nenabled = false\nbind = \"0.0.0.0\"\nport = 12345\n")
-                .expect("[web] 合法配置应可解析");
+        let config = PolicyConfig::parse(
+            "[web]\nenabled = false\nbind = \"0.0.0.0\"\nport = 12345\ncdp = true\n",
+        )
+        .expect("[web] 合法配置应可解析");
         assert!(!config.web().enabled);
         assert_eq!(config.web().bind, "0.0.0.0");
         assert_eq!(config.web().port, 12345);
+        assert!(config.web().cdp);
 
         let error =
             PolicyConfig::parse("[web]\nbind = \"   \"\n").expect_err("空白 bind 必须被拒绝");

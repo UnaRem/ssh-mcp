@@ -162,6 +162,7 @@ fn config() -> WebConfig {
         enabled: true,
         bind: "127.0.0.1".to_string(),
         port: 0,
+        cdp: false,
     }
 }
 
@@ -394,6 +395,7 @@ async fn disabled_config_does_not_listen() {
         enabled: false,
         bind: "127.0.0.1".to_string(),
         port,
+        cdp: false,
     };
     let server = start(&config, observer)
         .await
@@ -414,6 +416,7 @@ async fn occupied_port_fails_startup_with_readable_error() {
         enabled: true,
         bind: "127.0.0.1".to_string(),
         port,
+        cdp: false,
     };
     let error = match start(&config, observer).await {
         Ok(_) => panic!("端口被占用时必须启动失败"),

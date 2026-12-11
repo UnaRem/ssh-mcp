@@ -10,6 +10,7 @@
 //! enabled = true      # 默认 true；false 时完全不监听
 //! bind = "127.0.0.1"  # 默认回环地址；可改成隔离网卡地址
 //! port = 9527         # 默认 9527
+//! cdp = false         # 默认 false；true 时在同一服务上开 /cdp（JSON-RPC 2.0）
 //! ```
 //!
 //! 环境变量 `SSH_BRIDGE_WEB_BIND` / `SSH_BRIDGE_WEB_PORT` 覆盖对应字段（空值忽略）。
@@ -20,6 +21,8 @@
 //!
 //! - `GET /`：内联 HTML + JS 的单页观察界面（不引入前端构建链）。
 //! - `GET /ws`：WebSocket，JSON 文本帧。
+//! - `GET /cdp`：仅 `[web] cdp = true` 时存在，JSON-RPC 2.0 over WebSocket；
+//!   关闭时该路径返回 404。协议细节见 [`crate::cdp`]。
 //!
 //! # WS 协议
 //!
@@ -118,6 +121,8 @@ pub struct WebConfig {
     pub bind: String,
     /// 监听端口；默认 9527。0 表示由系统分配（测试用）。
     pub port: u16,
+    /// 是否在同一服务上挂载 `/cdp`（JSON-RPC 2.0 北向）。默认关闭。
+    pub cdp: bool,
 }
 
 impl Default for WebConfig {
@@ -126,6 +131,7 @@ impl Default for WebConfig {
             enabled: true,
             bind: DEFAULT_BIND.to_string(),
             port: DEFAULT_PORT,
+            cdp: false,
         }
     }
 }
@@ -136,6 +142,7 @@ impl WebConfig {
         enabled: Option<bool>,
         bind: Option<&str>,
         port: Option<u16>,
+        cdp: Option<bool>,
     ) -> Result<Self, String> {
         let defaults = Self::default();
         let bind = match bind {
@@ -152,6 +159,7 @@ impl WebConfig {
             enabled: enabled.unwrap_or(defaults.enabled),
             bind,
             port: port.unwrap_or(defaults.port),
+            cdp: cdp.unwrap_or(defaults.cdp),
         })
     }
 
@@ -443,10 +451,14 @@ pub async fn start(config: &WebConfig, observer: Observer) -> Result<Option<WebS
         )
     })?;
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
-        .route("/ws", get(ws_handler))
-        .with_state(observer);
+        .route("/ws", get(ws_handler));
+    // 关闭时根本不注册路由，/cdp 由 axum 统一返回 404；MCP 与观察页不受影响。
+    if config.cdp {
+        app = app.merge(crate::cdp::router());
+    }
+    let app = app.with_state(observer);
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let served = axum::serve(listener, app)
@@ -1027,20 +1039,24 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.bind, "127.0.0.1");
         assert_eq!(config.port, 9527);
+        assert!(!config.cdp, "CDP 默认关闭");
     }
 
     #[test]
     fn config_section_accepts_disabled_and_custom_bind() {
-        let config = WebConfig::from_section(Some(false), Some("192.168.10.2"), Some(9000))
-            .expect("合法 [web] 段");
+        let config =
+            WebConfig::from_section(Some(false), Some("192.168.10.2"), Some(9000), Some(true))
+                .expect("合法 [web] 段");
         assert!(!config.enabled);
         assert_eq!(config.bind, "192.168.10.2");
         assert_eq!(config.port, 9000);
+        assert!(config.cdp);
 
-        let defaults = WebConfig::from_section(None, None, None).expect("全部省略取默认值");
+        let defaults = WebConfig::from_section(None, None, None, None).expect("全部省略取默认值");
         assert_eq!(defaults, WebConfig::default());
 
-        let error = WebConfig::from_section(None, Some("  "), None).expect_err("空白 bind 非法");
+        let error =
+            WebConfig::from_section(None, Some("  "), None, None).expect_err("空白 bind 非法");
         assert!(error.contains("web.bind"), "{error}");
     }
 }
