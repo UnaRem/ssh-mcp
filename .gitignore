@@ -22,3 +22,7 @@ dist/
 
 # Rust 构建产物
 target/
+
+# 归档区的临时草稿
+legacy/.pi/plan/
+legacy/.pi/work/

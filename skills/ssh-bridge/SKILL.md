@@ -1,11 +1,11 @@
 ---
 name: ssh-bridge
-description: 在远端 Linux 上做事时用这套桥：常驻终端、执行命令、增量读屏、阻塞等待、发送输入、批量传输。涉及远端/服务器/SSH/部署/日志/进程/文件搬运的任务优先用它，而不是本地 bash 或手写 ssh/scp。Keywords: ssh remote terminal exec screen wait transfer sftp sudo log tail server deploy.
+description: "在远端 Linux 上做事时用这套桥：常驻终端、执行命令、增量读屏、阻塞等待、发送输入、批量传输。涉及远端/服务器/SSH/部署/日志/进程/文件搬运的任务优先用它，而不是本地 bash 或手写 ssh/scp。Keywords: ssh remote terminal exec screen wait transfer sftp sudo log tail server deploy."
 ---
 
 # ssh-bridge：远端终端、执行、读屏、等待、传输
 
-工具名可能带客户端前缀（如 `mcp__ssh_tool_terminal_exec`）。本文一律写短名。
+工具名可能带客户端前缀（如 `mcp__ssh_bridge_terminal_exec`）。本文一律写短名。
 
 ## 六个工具
 
