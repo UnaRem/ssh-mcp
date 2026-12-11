@@ -1,7 +1,8 @@
 //! MCP 工具面：标准输入输出上的 JSON-RPC 服务。
 //!
-//! 当前暴露四个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）、
-//! `terminal_screen`（读取可见屏幕）与 `terminal_wait`（在服务端等待条件成立）。
+//! 当前暴露五个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）、
+//! `terminal_screen`（读取可见屏幕）、`terminal_wait`（在服务端等待条件成立）与
+//! `transfer`（经 SFTP 批量上传 / 下载并核对两端 sha256）。
 //! 命令失败、超时与截断都以结果字段表达，只有请求本身不成立时才返回工具错误。
 
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use crate::terminal::{
     MAX_SCREEN_LINES_RETURN, MAX_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, TerminalInfo, TerminalPool,
     WaitCondition, WaitRequest,
 };
+use crate::transfer::TransferParams;
 
 /// `terminal_exec` 的参数。`deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -128,6 +130,8 @@ struct TerminalWaitParams {
 #[derive(Clone)]
 struct SshBridge {
     terminals: TerminalPool,
+    /// 与终端池共享同一个连接池；`transfer` 在池化连接上另开一条 SFTP 通道。
+    ssh: SshPool,
     config: Arc<SshConfig>,
     /// 策略配置在启动时加载一次；加载失败会保存错误，让每次 `terminal_exec`
     /// 返回 `bad_input`，而不是悄悄退回默认策略。
@@ -179,6 +183,20 @@ impl SshBridge {
     }
 
     #[tool(
+        name = "transfer",
+        description = "经一条独立 SFTP 通道在本机与远端之间批量搬文件，不占用、不污染终端。参数二选一：数组形 {host, entries:[{op,local,remote,overwrite?}], overwrite?}，或扁平形 {host, op, local, remote, overwrite?}；entries 最多 32 条。op=put 本机→远端，op=get 远端→本机。local 必须是本机绝对路径，remote 必须是远端 POSIX 绝对路径。每条结果带 index/op/local_path/remote_path/ok/bytes_local/bytes_remote/bytes_match/sha256_local/sha256_remote，失败另有 error_code（not_found、exists、too_large、hash_mismatch、policy_denied、invalid_path、permission_denied、local_io、remote_io、timeout）。单条失败不影响其他条目；overall ok=true 表示所有条目都成功。overwrite 默认 false，目标已存在时该条返回 exists。上传时本机边读边算 sha256，远端再经 SFTP 读一遍计算 sha256；下载时先经 SFTP 读远端算 sha256，再落盘并算本机 sha256；两端字节数或 sha256 不一致时该条 hash_mismatch。路径沙箱来自策略配置 [transfer] 的 local_sandbox / remote_sandbox，remote_sandbox 还会并入该 host 生效的全局 sandbox；沙箱与命令策略模式无关，写了就生效，越界条目 policy_denied。大小上限来自 [transfer] 的 max_entry_bytes / max_total_bytes（默认 64 MiB / 256 MiB），超限条目 too_large 并回报实际字节数。两种形状都不匹配或混用时返回 bad_input，错误体附一条可直接复制的完整 example。Keywords: ssh, sftp, transfer, upload, download, put, get, sha256, sandbox, batch"
+    )]
+    async fn transfer(
+        &self,
+        Parameters(params): Parameters<TransferParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        match self.transfer_entries(params).await {
+            Ok(value) => Ok(structured_ok(value)),
+            Err(error) => Err(structured_error(&error)),
+        }
+    }
+
+    #[tool(
         name = "terminal_wait",
         description = "在服务端等待一个条件成立，命中即返回，等待期间不占模型轮次。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main（首次用到时惰性创建）。kind=pattern：arg 是 Rust regex，只在调用之后新增的屏幕可见行里匹配，命中返回该行的行号与文本，cursor 为命中行号；kind=exit：等当前 RUNNING 命令结束、终端回到 IDLE（本就 IDLE 时立即返回），返回 last_exit_code；kind=idle：等终端 IDLE 且连续 quiet_ms（默认 500，上限 5000）无新输出，返回当前 cursor。timeout_ms 默认 30000、上限 120000，超出只截断并通过 timeout_ms / timeout_ms_requested / timeout_capped 回报。超时是数据：timed_out=true 并返回截至当时的 cursor 与已产生的匹配情况，不是工具错误。等待不阻塞同一连接上的其他终端；同一终端同一时刻只允许一个 wait，第二个返回 bad_input。终端在等待中被关闭返回结构化错误。已知限制：Rust regex 无回溯、时间线性，但按行匹配大输出的成本随行数和行长增长；pattern 只能匹配仍留在屏幕环形缓冲（1 万行）内的新增行。Keywords: ssh, terminal, wait, pattern, exit, idle, timeout, poll"
     )]
@@ -214,8 +232,10 @@ impl SshBridge {
                 Err(error)
             }
         };
+        let ssh = SshPool::new(host_key_policy, default_path());
         Self {
-            terminals: TerminalPool::new(SshPool::new(host_key_policy, default_path())),
+            terminals: TerminalPool::new(ssh.clone()),
+            ssh,
             config: Arc::new(config),
             policy: Arc::new(policy),
         }
@@ -491,6 +511,26 @@ impl SshBridge {
         }
         Ok(payload)
     }
+
+    /// 传输入口：先解析两种参数形状，再按 host 解析生效策略与沙箱。
+    async fn transfer_entries(&self, params: TransferParams) -> Result<Value, ToolError> {
+        let request = params.into_request()?;
+        let target = self.config.resolve(&request.host)?;
+        let policy = self
+            .policy
+            .as_ref()
+            .as_ref()
+            .map_err(|message| ToolError::BadInput(format!("{message}；transfer 拒绝执行")))?;
+        let connection_key = target.key();
+        let user_host = format!("{}@{}", target.user, target.host);
+        let candidates: [&str; 4] = [
+            request.host.as_str(),
+            connection_key.as_str(),
+            target.host.as_str(),
+            user_host.as_str(),
+        ];
+        crate::transfer::execute(&self.ssh, &target, policy, &candidates, request.entries).await
+    }
 }
 
 /// 放行时随结果返回的生效策略说明。黑名单模式明确标注「未校验路径沙箱」，
@@ -532,7 +572,7 @@ fn terminal_created(info: &TerminalInfo, host: &str) -> Value {
 
 #[tool_handler(
     name = "ssh-bridge",
-    instructions = "在 ~/.ssh/config 的主机上维护常驻终端并执行命令；命令失败、超时与截断都以结果字段表达。"
+    instructions = "在 ~/.ssh/config 的主机上维护常驻终端、执行命令，并经独立 SFTP 通道批量传输文件；命令失败、超时、截断与单条传输失败都以结果字段表达。"
 )]
 impl ServerHandler for SshBridge {}
 
@@ -606,7 +646,8 @@ mod tests {
                 "terminal",
                 "terminal_exec",
                 "terminal_screen",
-                "terminal_wait"
+                "terminal_wait",
+                "transfer"
             ]
         );
 
@@ -657,6 +698,60 @@ mod tests {
             Some(&Value::Bool(false)),
             "未知参数必须在 schema 层被拒绝"
         );
+
+        let transfer = tool_by_name("transfer");
+        assert_eq!(
+            parameter_names(&transfer),
+            ["entries", "host", "local", "op", "overwrite", "remote"]
+        );
+        assert_eq!(required_names(&transfer), ["host"]);
+        assert_eq!(
+            transfer.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "未知参数必须在 schema 层被拒绝"
+        );
+        let shapes = transfer
+            .input_schema
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .expect("transfer 应声明 entries[] 与扁平形二选一");
+        assert_eq!(shapes.len(), 2, "两种参数形状必须互斥：{shapes:?}");
+        let entries = transfer
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get("entries"))
+            .expect("transfer 应有 entries");
+        assert_eq!(entries.get("maxItems"), Some(&json!(32)));
+        assert_eq!(entries.get("minItems"), Some(&json!(1)));
+        let item = entries.get("items").expect("entries.items 应有 schema");
+        let mut item_required: Vec<&str> = item
+            .get("required")
+            .and_then(Value::as_array)
+            .expect("每个条目都应要求 op/local/remote")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        item_required.sort_unstable();
+        assert_eq!(item_required, ["local", "op", "remote"]);
+        assert_eq!(
+            item.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "条目里的未知字段必须在 schema 层被拒绝"
+        );
+        let op = transfer
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get("op"))
+            .expect("transfer 应有 op");
+        let mut ops: Vec<&str> = op
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .expect("op 应是 oneOf 枚举")
+            .iter()
+            .filter_map(|variant| variant.get("const").and_then(Value::as_str))
+            .collect();
+        ops.sort_unstable();
+        assert_eq!(ops, ["get", "put"]);
     }
 
     #[test]

@@ -9,6 +9,10 @@ pub enum ToolError {
     #[error("{0}")]
     BadInput(String),
 
+    /// 参数形状不成立，同时附一条可直接复制的完整参数示例。
+    #[error("{message}")]
+    BadInputExample { message: String, example: Value },
+
     #[error("未知主机 {host:?}")]
     UnknownHost {
         host: String,
@@ -63,7 +67,7 @@ pub enum ToolError {
 impl ToolError {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::BadInput(_) => "bad_input",
+            Self::BadInput(_) | Self::BadInputExample { .. } => "bad_input",
             Self::UnknownHost { .. } => "unknown_host",
             Self::ConnectFailed { .. } => "connect_failed",
             Self::AuthFailed { .. } => "auth_failed",
@@ -154,6 +158,9 @@ impl ToolError {
                 object.insert("mode".to_string(), json!(mode));
                 // 明确告诉调用方：请求没有离开本机。
                 object.insert("executed".to_string(), json!(false));
+            }
+            Self::BadInputExample { example, .. } => {
+                object.insert("example".to_string(), example.clone());
             }
             Self::BadInput(_) | Self::Internal(_) => {}
         }

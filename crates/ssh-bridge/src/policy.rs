@@ -13,8 +13,10 @@
 //! # 全局默认策略：blacklist（默认）| whitelist
 //! mode = "blacklist"
 //!
-//! # 白名单模式下的路径沙箱；黑名单模式不读它，也不会假装读它。
-//! # allow 与 sandbox 只在 whitelist 模式生效；redlines 在两种模式下都生效。
+//! # 命令执行的路径沙箱：只在 whitelist 模式检查命令里的路径；
+//! # 其中列出的远端路径同时作为 transfer 工具的远端沙箱（与 mode 无关）；
+//! # 在 POSIX 主机上这些路径也是本机绝对路径，因此同时约束 transfer 的本机侧。
+//! # allow 只在 whitelist 模式生效；redlines 在两种模式下都生效。
 //! sandbox = ["/home/bridge", "/srv/app", "/tmp"]
 //!
 //! # 追加白名单项：命令名 + 可选的参数前缀（参数前缀必须逐项相等）
@@ -48,6 +50,17 @@
 //! name = "no-docker-rm"
 //! command = "docker"
 //! args_prefix = ["rm"]
+//!
+//! # 传输专用配置（可选）。这些字段与 mode 无关：写了沙箱/上限就生效。
+//! [transfer]
+//! max_entry_bytes = 67108864      # 单条目源文件大小上限，默认 64 MiB
+//! max_total_bytes = 268435456     # 一次调用累计传输上限，默认 256 MiB
+//! local_sandbox = ["/home/me/work"]   # 本机绝对路径前缀
+//! remote_sandbox = ["/srv/app"]       # 远端 POSIX 绝对路径前缀
+//! # 远端沙箱还会并入该 host 生效的全局/覆盖 `sandbox`（它本来就是远端路径）。
+//! # POSIX 主机上全局 sandbox 也约束本机侧；Windows 上远端 POSIX 路径不是本机
+//! # 绝对路径，本机侧只由 local_sandbox 约束。
+//! # 黑名单模式下的命令执行仍不做路径沙箱检查；transfer 独立执行这里写明的沙箱。
 //! ```
 //!
 //! ## 拆解规则
@@ -67,7 +80,8 @@
 //! - 黑名单模式对通过变量拼接出的命令名/路径（`X=rm; $X -rf /`）、`printf|sh`、
 //!   脚本文件、`find -exec`、`xargs`、`ssh host 'cmd'`、`docker exec` 等转发到别处
 //!   执行的构造无法判定，只按字面文本尽力匹配。
-//! - 黑名单模式**不做**路径沙箱检查：它不会因为路径在沙箱外而拒绝，也不声称做过。
+//! - 黑名单模式下的**命令执行**不做路径沙箱检查：它不会因为命令里的路径在沙箱外而拒绝，
+//!   也不声称做过；`transfer` 的沙箱是独立配置，与 mode 无关（见 `[transfer]`）。
 //! - 白名单模式拒绝一切动态词、命令替换、`bash -c` 与 `eval`，但白名单条目本身
 //!   仍可能被命令行选项间接利用（例如被允许命令的配置文件、`--config=/etc/...`）；
 //!   沙箱只覆盖可静态判定的 `/`、`./`、`../`、`~` 前缀参数与 `--flag=/path`；
@@ -170,6 +184,31 @@ impl HostScope {
     }
 }
 
+/// 传输专用配置：沙箱与大小上限。与命令策略的 `mode` 无关，
+/// 只要写了对应字段就生效（`transfer` 工具在结果里如实回报）。
+#[derive(Debug, Clone)]
+pub struct TransferConfig {
+    /// 单条目源文件/目标文件的大小上限（字节）。
+    pub max_entry_bytes: u64,
+    /// 一次调用累计传输的字节上限。
+    pub max_total_bytes: u64,
+    /// 本机路径沙箱：本机绝对路径前缀。
+    pub local_sandbox: Vec<String>,
+    /// 远端路径沙箱：远端 POSIX 绝对路径前缀。
+    pub remote_sandbox: Vec<String>,
+}
+
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: 64 * 1024 * 1024,
+            max_total_bytes: 256 * 1024 * 1024,
+            local_sandbox: Vec::new(),
+            remote_sandbox: Vec::new(),
+        }
+    }
+}
+
 /// 解析并校验后的策略配置。
 #[derive(Debug, Clone, Default)]
 pub struct PolicyConfig {
@@ -178,6 +217,7 @@ pub struct PolicyConfig {
     allow: Vec<AllowRule>,
     redlines: Vec<RedlineRule>,
     hosts: Vec<HostScope>,
+    transfer: TransferConfig,
 }
 
 /// 策略配置的默认路径：`SSH_BRIDGE_CONFIG` 或 `~/.ssh_bridge/config.toml`。
@@ -258,6 +298,7 @@ impl PolicyConfig {
         };
         let allow = parse_allow(raw.allow.unwrap_or_default(), "全局")?;
         let redlines = parse_redlines(raw.redlines.unwrap_or_default(), "全局")?;
+        let transfer = parse_transfer(raw.transfer)?;
 
         let mut hosts = Vec::new();
         let mut seen = BTreeMap::new();
@@ -298,7 +339,13 @@ impl PolicyConfig {
             allow,
             redlines,
             hosts,
+            transfer,
         })
+    }
+
+    /// 传输专用配置（沙箱与大小上限）。
+    pub fn transfer(&self) -> &TransferConfig {
+        &self.transfer
     }
 
     /// 叠加命中的 host 覆盖。精确键优先，`*` 兜底。
@@ -364,6 +411,16 @@ struct RawConfig {
     allow: Option<Vec<RawAllow>>,
     redlines: Option<Vec<RawRedline>>,
     hosts: Option<BTreeMap<String, RawScope>>,
+    transfer: Option<RawTransfer>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTransfer {
+    max_entry_bytes: Option<u64>,
+    max_total_bytes: Option<u64>,
+    local_sandbox: Option<Vec<String>>,
+    remote_sandbox: Option<Vec<String>>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -405,6 +462,52 @@ fn parse_sandbox(entries: Vec<String>, scope: &str) -> Result<Vec<String>, Strin
             ));
         }
         paths.push(normalize_path(trimmed));
+    }
+    Ok(paths)
+}
+
+fn parse_transfer(raw: Option<RawTransfer>) -> Result<TransferConfig, String> {
+    let defaults = TransferConfig::default();
+    let Some(raw) = raw else {
+        return Ok(defaults);
+    };
+    let max_entry_bytes = raw.max_entry_bytes.unwrap_or(defaults.max_entry_bytes);
+    if max_entry_bytes == 0 {
+        return Err("transfer.max_entry_bytes 必须大于 0".to_string());
+    }
+    let max_total_bytes = raw.max_total_bytes.unwrap_or(defaults.max_total_bytes);
+    if max_total_bytes == 0 {
+        return Err("transfer.max_total_bytes 必须大于 0".to_string());
+    }
+    let remote_sandbox = match raw.remote_sandbox {
+        Some(entries) => parse_sandbox(entries, "transfer")?,
+        None => Vec::new(),
+    };
+    let local_sandbox = match raw.local_sandbox {
+        Some(entries) => parse_local_sandbox(entries)?,
+        None => Vec::new(),
+    };
+    Ok(TransferConfig {
+        max_entry_bytes,
+        max_total_bytes,
+        local_sandbox,
+        remote_sandbox,
+    })
+}
+
+fn parse_local_sandbox(entries: Vec<String>) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err("transfer.local_sandbox 的条目不能为空".to_string());
+        }
+        if !Path::new(trimmed).is_absolute() {
+            return Err(format!(
+                "transfer.local_sandbox 的条目 {entry:?} 必须是本机绝对路径"
+            ));
+        }
+        paths.push(trimmed.to_string());
     }
     Ok(paths)
 }
@@ -1998,7 +2101,7 @@ fn is_path_like(text: &str) -> bool {
         || text.starts_with('~')
 }
 
-fn normalize_path(raw: &str) -> String {
+pub(crate) fn normalize_path(raw: &str) -> String {
     let absolute = raw.starts_with('/');
     let mut parts: Vec<&str> = Vec::new();
     for part in raw.split('/') {
@@ -2022,7 +2125,7 @@ fn normalize_path(raw: &str) -> String {
     }
 }
 
-fn within_sandbox(path: &str, sandbox: &[String]) -> bool {
+pub(crate) fn within_sandbox(path: &str, sandbox: &[String]) -> bool {
     sandbox.iter().any(|root| {
         if root == "/" {
             return true;
@@ -2629,6 +2732,34 @@ command = "ls"
         ));
         assert!(within_sandbox("/srv/app/x", &["/srv/app".to_string()]));
         assert!(within_sandbox("/anything", &["/".to_string()]));
+    }
+
+    #[test]
+    fn transfer_config_is_optional_validated_and_independent_of_mode() {
+        let defaults = PolicyConfig::parse("mode = \"blacklist\"\n").expect("默认策略应可解析");
+        assert_eq!(defaults.transfer().max_entry_bytes, 64 * 1024 * 1024);
+        assert_eq!(defaults.transfer().max_total_bytes, 256 * 1024 * 1024);
+        assert!(defaults.transfer().local_sandbox.is_empty());
+        assert!(defaults.transfer().remote_sandbox.is_empty());
+
+        let local = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+        let config = PolicyConfig::parse(&format!(
+            "mode = \"blacklist\"\n[transfer]\nmax_entry_bytes = 10\nmax_total_bytes = 20\nremote_sandbox = [\"/tmp/app\"]\nlocal_sandbox = [\"{local}\"]\n"
+        ))
+        .expect("合法 transfer 配置应可解析");
+        assert_eq!(config.transfer().max_entry_bytes, 10);
+        assert_eq!(config.transfer().max_total_bytes, 20);
+        assert_eq!(config.transfer().remote_sandbox, ["/tmp/app"]);
+        assert_eq!(config.transfer().local_sandbox.len(), 1);
+        // transfer 的沙箱与上限不是命令策略模式的一部分。
+        assert_eq!(config.effective(&["x"]).mode, PolicyMode::Blacklist);
+
+        let error =
+            PolicyConfig::parse("[transfer]\nmax_entry_bytes = 0\n").expect_err("零上限必须被拒绝");
+        assert!(error.contains("max_entry_bytes"), "{error}");
+        let error = PolicyConfig::parse("[transfer]\nlocal_sandbox = [\"relative\"]\n")
+            .expect_err("相对本机沙箱必须被拒绝");
+        assert!(error.contains("绝对路径"), "{error}");
     }
 
     #[test]

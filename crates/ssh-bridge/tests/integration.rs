@@ -249,6 +249,11 @@ impl Mcp {
         self.call("terminal_screen", arguments)
     }
 
+    /// 调 `transfer`：参数形状由调用方决定。
+    fn transfer(&mut self, arguments: Value) -> Value {
+        self.call("transfer", arguments)
+    }
+
     /// 调 `terminal_wait`；不带的参数就不出现在请求里。
     fn wait(
         &mut self,
@@ -401,7 +406,8 @@ fn tool_contract_is_served_over_stdio() {
             "terminal",
             "terminal_exec",
             "terminal_screen",
-            "terminal_wait"
+            "terminal_wait",
+            "transfer"
         ],
         "工具名集合被锁死"
     );
@@ -526,6 +532,60 @@ fn tool_contract_is_served_over_stdio() {
         .collect();
     kinds.sort_unstable();
     assert_eq!(kinds, ["exit", "idle", "pattern"]);
+
+    let transfer = tool_by_name(tools, "transfer");
+    let schema = transfer
+        .get("inputSchema")
+        .expect("transfer 工具应带 inputSchema");
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("transfer inputSchema 应有 properties");
+    let mut parameter_names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    parameter_names.sort_unstable();
+    assert_eq!(
+        parameter_names,
+        ["entries", "host", "local", "op", "overwrite", "remote"]
+    );
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("transfer inputSchema 应有 required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["host"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "transfer 的未知参数必须在 schema 层被拒绝"
+    );
+    let shapes = schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .expect("transfer 应声明两种互斥形状");
+    assert_eq!(shapes.len(), 2, "entries[] 与扁平形必须二选一：{shapes:?}");
+    let entries_schema = properties.get("entries").expect("transfer 应有 entries");
+    assert_eq!(entries_schema.get("maxItems"), Some(&json!(32)));
+    assert_eq!(entries_schema.get("minItems"), Some(&json!(1)));
+    let item = entries_schema
+        .get("items")
+        .expect("entries.items 应有 schema");
+    let mut item_required: Vec<&str> = item
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("每个条目都应要求 op/local/remote")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    item_required.sort_unstable();
+    assert_eq!(item_required, ["local", "op", "remote"]);
+    assert_eq!(
+        item.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "条目里的未知字段必须在 schema 层被拒绝"
+    );
 }
 
 fn tool_by_name<'a>(tools: &'a [Value], name: &str) -> &'a Value {
@@ -2031,4 +2091,566 @@ fn invalid_policy_config_is_bad_input() {
         .and_then(Value::as_str)
         .expect("bad_input 应带 message");
     assert!(message.contains("line"), "TOML 语法错误应带行号：{message}");
+}
+
+// ---------------------------------------------------------------------------
+// transfer：真实靶机上的批量 SFTP、哈希、沙箱与参数示例。
+// ---------------------------------------------------------------------------
+
+fn transfer_entries(result: &Value) -> &[Value] {
+    structured(result)
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| panic!("transfer 结果应带 entries 数组：{result}"))
+}
+
+fn entry_code(entry: &Value) -> Option<&str> {
+    entry.get("error_code").and_then(Value::as_str)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn local_text(path: &std::path::Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// 每次测试用 work_dir 的名字做远端唯一目录，避免依赖靶机上的残留。
+fn remote_scratch(mcp: &Mcp) -> String {
+    let name = mcp
+        .work_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("测试临时目录应有合法名字");
+    format!("/tmp/{name}")
+}
+
+#[test]
+fn transfer_batch_uploads_ten_files_with_matching_hashes() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = remote_scratch(&mcp);
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    let local_dir = mcp.work_dir.join("batch");
+    std::fs::create_dir_all(&local_dir).expect("创建本机批量测试目录");
+    let mut entries = Vec::new();
+    let mut expected_hashes = Vec::new();
+    let mut expected_sizes = Vec::new();
+    for index in 0..10 {
+        let content = format!("batch entry {index}\nsecond line {}\n", index * index);
+        let path = local_dir.join(format!("file-{index}.txt"));
+        std::fs::write(&path, content.as_bytes()).expect("写本机批量测试文件");
+        entries.push(json!({
+            "op": "put",
+            "local": local_text(&path),
+            "remote": format!("{remote_dir}/file-{index}.txt"),
+        }));
+        expected_hashes.push(sha256_hex(content.as_bytes()));
+        expected_sizes.push(content.len() as u64);
+    }
+
+    let result = mcp.transfer(json!({ "host": host, "entries": entries }));
+    assert_not_error(&result);
+    let payload = structured(&result);
+    assert_eq!(payload.get("ok"), Some(&json!(true)), "10 条应全部成功");
+    assert_eq!(payload.get("entry_count"), Some(&json!(10)));
+    assert_eq!(payload.get("succeeded"), Some(&json!(10)));
+    assert_eq!(payload.get("failed"), Some(&json!(0)));
+
+    let results = transfer_entries(&result);
+    assert_eq!(results.len(), 10);
+    for (index, entry) in results.iter().enumerate() {
+        assert_eq!(entry.get("index"), Some(&json!(index)));
+        assert_eq!(entry.get("op").and_then(Value::as_str), Some("put"));
+        assert_eq!(
+            entry.get("ok"),
+            Some(&json!(true)),
+            "第 {index} 条应成功：{entry}"
+        );
+        assert_eq!(entry.get("bytes_match"), Some(&json!(true)));
+        assert_eq!(
+            entry.get("bytes_local"),
+            Some(&json!(expected_sizes[index]))
+        );
+        assert_eq!(
+            entry.get("bytes_remote"),
+            Some(&json!(expected_sizes[index]))
+        );
+        assert_eq!(
+            entry.get("sha256_local").and_then(Value::as_str),
+            Some(expected_hashes[index].as_str())
+        );
+        assert_eq!(
+            entry.get("sha256_remote").and_then(Value::as_str),
+            Some(expected_hashes[index].as_str())
+        );
+    }
+
+    // 远端自己算一遍，确认 sha256_remote 不是把本机值原样抄回来。
+    let check = mcp.exec(
+        &host,
+        &format!("sha256sum {remote_dir}/file-0.txt"),
+        Some(5000),
+    );
+    assert_not_error(&check);
+    assert!(
+        stdout_of(&check).contains(&expected_hashes[0]),
+        "远端 sha256 应与结果一致：{}",
+        stdout_of(&check)
+    );
+
+    // 扁平形同样可用。
+    let flat_path = local_dir.join("flat.txt");
+    std::fs::write(&flat_path, b"flat shape\n").expect("写扁平形测试文件");
+    let flat = mcp.transfer(json!({
+        "host": host,
+        "op": "put",
+        "local": local_text(&flat_path),
+        "remote": format!("{remote_dir}/flat.txt"),
+    }));
+    assert_ok(&flat);
+    assert_eq!(transfer_entries(&flat).len(), 1);
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+#[test]
+fn transfer_binary_roundtrip_is_byte_exact_and_leaves_terminal_clean() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = remote_scratch(&mcp);
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    // 建目录用了主终端；记录当时的活动终端数与屏幕游标。
+    let listing_before = mcp.manage(&host, "list", None, None);
+    assert_ok(&listing_before);
+    let terminal_count_before = structured(&listing_before)
+        .get("terminals")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .expect("list 应返回 terminals");
+    let screen_before = mcp.screen(&host, None, None, None);
+    let cursor_before = structured(&screen_before)
+        .get("cursor")
+        .and_then(Value::as_u64)
+        .expect("screen 应返回 cursor");
+
+    let local_dir = mcp.work_dir.join("binary");
+    std::fs::create_dir_all(&local_dir).expect("创建二进制测试目录");
+    let source_path = local_dir.join("binary name [x].bin");
+    // 跨过 64 KiB 分块边界，验证多块往返而不是单块特例。
+    let mut source: Vec<u8> = (0..=255u8).cycle().take(256 * 1024 + 37).collect();
+    source.extend_from_slice(b"\r\n\0\xff\xfe special []{} $VAR `tick`\n");
+    std::fs::write(&source_path, &source).expect("写二进制源文件");
+    let expected = sha256_hex(&source);
+
+    let remote_path = format!("{remote_dir}/binary name [x].bin");
+    let downloaded = local_dir.join("downloaded name [x].bin");
+    let result = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "put", "local": local_text(&source_path), "remote": remote_path },
+            { "op": "get", "local": local_text(&downloaded), "remote": remote_path },
+        ],
+    }));
+    assert_not_error(&result);
+    let payload = structured(&result);
+    assert_eq!(payload.get("ok"), Some(&json!(true)), "{payload}");
+    let results = transfer_entries(&result);
+    assert_eq!(results.len(), 2);
+    for entry in results {
+        assert_eq!(entry.get("ok"), Some(&json!(true)), "{entry}");
+        assert_eq!(entry.get("bytes_match"), Some(&json!(true)));
+        assert_eq!(
+            entry.get("sha256_local").and_then(Value::as_str),
+            Some(expected.as_str())
+        );
+        assert_eq!(
+            entry.get("sha256_remote").and_then(Value::as_str),
+            Some(expected.as_str())
+        );
+    }
+    let roundtrip = std::fs::read(&downloaded).expect("读取下载文件");
+    assert_eq!(roundtrip, source, "二进制往返必须逐字节相等");
+
+    // 传输不应新增终端，也不应向主终端写任何内容。
+    let listing_after = mcp.manage(&host, "list", None, None);
+    assert_ok(&listing_after);
+    let terminal_count_after = structured(&listing_after)
+        .get("terminals")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .expect("list 应返回 terminals");
+    assert_eq!(terminal_count_after, terminal_count_before);
+    let screen_after = mcp.screen(&host, None, Some(cursor_before), None);
+    assert_eq!(
+        structured(&screen_after)
+            .get("line_count")
+            .and_then(Value::as_u64),
+        Some(0),
+        "SFTP 传输不应污染主终端：{screen_after}"
+    );
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+#[test]
+fn transfer_existing_target_is_reported_without_touching_other_entries() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = remote_scratch(&mcp);
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    let local_dir = mcp.work_dir.join("exists");
+    std::fs::create_dir_all(&local_dir).expect("创建 exists 测试目录");
+    let existing = local_dir.join("existing.txt");
+    let fresh = local_dir.join("fresh.txt");
+    std::fs::write(&existing, b"original content").expect("写已存在文件");
+    std::fs::write(&fresh, b"fresh content").expect("写新文件");
+    let remote_existing = format!("{remote_dir}/existing.txt");
+
+    let first = mcp.transfer(json!({
+        "host": host,
+        "op": "put",
+        "local": local_text(&existing),
+        "remote": remote_existing,
+        "overwrite": true,
+    }));
+    assert_ok(&first);
+
+    let second = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "put", "local": local_text(&existing), "remote": remote_existing },
+            { "op": "put", "local": local_text(&fresh), "remote": format!("{remote_dir}/fresh.txt") },
+        ],
+    }));
+    assert_not_error(&second);
+    let payload = structured(&second);
+    assert_eq!(payload.get("ok"), Some(&json!(false)), "整体不应宣称全成功");
+    assert_eq!(payload.get("succeeded"), Some(&json!(1)));
+    assert_eq!(payload.get("failed"), Some(&json!(1)));
+    let results = transfer_entries(&second);
+    assert_eq!(entry_code(&results[0]), Some("exists"), "{}", results[0]);
+    assert_eq!(results[0].get("ok"), Some(&json!(false)));
+    assert_eq!(
+        results[1].get("ok"),
+        Some(&json!(true)),
+        "其它条目应照常：{}",
+        results[1]
+    );
+
+    // 已存在的远端文件内容不能被覆盖：下载回来应与 original 一致。
+    let copy = local_dir.join("copy.txt");
+    let fetched = mcp.transfer(json!({
+        "host": host,
+        "op": "get",
+        "local": local_text(&copy),
+        "remote": remote_existing,
+    }));
+    assert_ok(&fetched);
+    assert_eq!(
+        std::fs::read(&copy).expect("读取回传文件"),
+        b"original content"
+    );
+
+    // overwrite=true 时才允许替换远端目标。
+    std::fs::write(&existing, b"replaced content").expect("改写本机文件");
+    let overwritten = mcp.transfer(json!({
+        "host": host,
+        "op": "put",
+        "local": local_text(&existing),
+        "remote": remote_existing,
+        "overwrite": true,
+    }));
+    assert_ok(&overwritten);
+    let replaced_copy = local_dir.join("replaced.txt");
+    let replaced = mcp.transfer(json!({
+        "host": host,
+        "op": "get",
+        "local": local_text(&replaced_copy),
+        "remote": remote_existing,
+    }));
+    assert_ok(&replaced);
+    assert_eq!(
+        std::fs::read(&replaced_copy).expect("读取替换后的文件"),
+        b"replaced content"
+    );
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+#[test]
+fn transfer_missing_remote_file_is_not_found_while_others_succeed() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = remote_scratch(&mcp);
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    let local_dir = mcp.work_dir.join("not-found");
+    std::fs::create_dir_all(&local_dir).expect("创建 not-found 测试目录");
+    let source = local_dir.join("source.txt");
+    let missing_target = local_dir.join("missing.txt");
+    std::fs::write(&source, b"source content").expect("写源文件");
+
+    let result = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "get", "local": local_text(&missing_target), "remote": format!("{remote_dir}/does-not-exist.txt") },
+            { "op": "put", "local": local_text(&source), "remote": format!("{remote_dir}/source.txt") },
+        ],
+    }));
+    assert_not_error(&result);
+    let payload = structured(&result);
+    assert_eq!(payload.get("ok"), Some(&json!(false)));
+    assert_eq!(payload.get("succeeded"), Some(&json!(1)));
+    assert_eq!(payload.get("failed"), Some(&json!(1)));
+    let results = transfer_entries(&result);
+    assert_eq!(entry_code(&results[0]), Some("not_found"), "{}", results[0]);
+    assert_eq!(results[1].get("ok"), Some(&json!(true)), "{}", results[1]);
+    assert!(!missing_target.exists(), "失败条目不应留下本机目标文件");
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+#[test]
+fn transfer_paths_outside_sandbox_are_policy_denied() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let sandbox_name = format!("ssh-bridge-sandbox-{}", std::process::id());
+    let local_sandbox_root = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+    // POSIX 主机上全局 sandbox 同时是本机沙箱，因此远端根必须罩住本机临时目录，
+    // 否则沙箱内条目会先在本机侧被拒。Windows 上远端 POSIX 路径不参与本机检查。
+    let (global_sandbox, remote_sandbox) = if cfg!(windows) {
+        let root = format!("/tmp/{sandbox_name}");
+        (root.clone(), root)
+    } else {
+        (
+            local_sandbox_root.clone(),
+            format!("{local_sandbox_root}/{sandbox_name}"),
+        )
+    };
+    // 远端沙箱沿用命令策略的全局 sandbox（它本来就是远端 POSIX 路径）；
+    // 即使 mode=blacklist（命令执行不做沙箱检查），transfer 也会执行它。
+    let policy = format!(
+        "mode = \"blacklist\"\nsandbox = [\"{global_sandbox}\"]\n\n[transfer]\nlocal_sandbox = [\"{local_sandbox_root}\"]\n"
+    );
+    let mut mcp = Mcp::start_with_policy(&target.password, Some(&policy));
+    mcp.initialize();
+    let host = target.spec();
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_sandbox}"), Some(5000));
+    assert_not_error(&created);
+
+    let local_dir = mcp.work_dir.join("sandbox");
+    std::fs::create_dir_all(&local_dir).expect("创建沙箱测试目录");
+    let allowed_local = local_dir.join("allowed.txt");
+    std::fs::write(&allowed_local, b"allowed").expect("写沙箱内文件");
+    // 本机沙箱外且确实存在的文件：Windows 用系统文件，POSIX 用 /etc 下的文件。
+    let outside_local = if cfg!(windows) {
+        std::path::PathBuf::from("C:/Windows/win.ini")
+    } else {
+        std::path::PathBuf::from("/etc/hostname")
+    };
+    let allowed_remote = format!("{remote_sandbox}/allowed.txt");
+    let outside_remote = format!("/etc/ssh-bridge-outside-{}", std::process::id());
+
+    let result = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "put", "local": local_text(&allowed_local), "remote": allowed_remote },
+            { "op": "put", "local": local_text(&allowed_local), "remote": outside_remote },
+            { "op": "get", "local": local_text(&local_dir.join("hostname.txt")), "remote": "/etc/hostname" },
+            { "op": "put", "local": local_text(&outside_local), "remote": format!("{remote_sandbox}/outside.txt") },
+        ],
+    }));
+    assert_not_error(&result);
+    let payload = structured(&result);
+    assert_eq!(payload.get("ok"), Some(&json!(false)));
+    assert_eq!(
+        payload
+            .get("sandbox")
+            .and_then(|sandbox| sandbox.get("enforced")),
+        Some(&json!(true))
+    );
+    assert_eq!(
+        payload.get("policy").and_then(|policy| policy.get("mode")),
+        Some(&json!("blacklist")),
+        "transfer 沙箱与命令策略模式无关"
+    );
+    let results = transfer_entries(&result);
+    assert_eq!(results[0].get("ok"), Some(&json!(true)), "{}", results[0]);
+    for (index, entry) in results.iter().enumerate().skip(1) {
+        assert_eq!(
+            entry_code(entry),
+            Some("policy_denied"),
+            "第 {index} 条应在沙箱外被拒：{entry}"
+        );
+        assert_eq!(entry.get("ok"), Some(&json!(false)));
+    }
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_sandbox}"), Some(5000));
+}
+
+#[test]
+fn transfer_bad_shape_returns_copyable_example() {
+    // 形状错误在解析 host、建连之前就返回，不需要靶机。
+    let mut mcp = Mcp::start("unused");
+    mcp.initialize();
+
+    for (label, arguments) in [
+        ("缺少条目形状", json!({ "host": "example" })),
+        (
+            "两种形状混用",
+            json!({
+                "host": "example",
+                "entries": [{ "op": "put", "local": "/tmp/a", "remote": "/tmp/b" }],
+                "op": "put",
+                "local": "/tmp/c",
+                "remote": "/tmp/d",
+            }),
+        ),
+        ("空 entries", json!({ "host": "example", "entries": [] })),
+        (
+            "未知字段",
+            json!({
+                "host": "example",
+                "op": "put",
+                "local": "/tmp/a",
+                "remote": "/tmp/b",
+                "unexpected": true,
+            }),
+        ),
+        ("超过条目上限", {
+            let entries: Vec<Value> = (0..=32)
+                .map(|index| {
+                    json!({
+                        "op": "put",
+                        "local": format!("/tmp/a{index}"),
+                        "remote": format!("/tmp/b{index}"),
+                    })
+                })
+                .collect();
+            json!({ "host": "example", "entries": entries })
+        }),
+    ] {
+        let result = mcp.transfer(arguments);
+        assert!(is_error(&result), "{label} 应是工具错误：{result}");
+        let payload = structured(&result);
+        assert_eq!(
+            payload.get("code").and_then(Value::as_str),
+            Some("bad_input"),
+            "{label} 应返回 bad_input：{payload}"
+        );
+        let example = payload
+            .get("example")
+            .unwrap_or_else(|| panic!("{label} 的结果应附 example：{payload}"));
+        assert!(
+            example.get("host").and_then(Value::as_str).is_some(),
+            "example 应是完整参数：{example}"
+        );
+        let entries = example
+            .get("entries")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("example 应给出 entries[] 形状：{example}"));
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(entry.get("op").is_some());
+            assert!(entry.get("local").is_some());
+            assert!(entry.get("remote").is_some());
+        }
+    }
+}
+
+#[test]
+fn transfer_size_limits_report_actual_bytes() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let policy = "[transfer]\nmax_entry_bytes = 16\nmax_total_bytes = 24\n";
+    let mut mcp = Mcp::start_with_policy(&target.password, Some(policy));
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = remote_scratch(&mcp);
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    let local_dir = mcp.work_dir.join("limits");
+    std::fs::create_dir_all(&local_dir).expect("创建限流测试目录");
+    let small_a = local_dir.join("small-a.txt");
+    let small_b = local_dir.join("small-b.txt");
+    let small_c = local_dir.join("small-c.txt");
+    let big = local_dir.join("big.txt");
+    std::fs::write(&small_a, [b'a'; 10]).expect("写 small-a");
+    std::fs::write(&small_b, [b'b'; 10]).expect("写 small-b");
+    std::fs::write(&small_c, [b'c'; 10]).expect("写 small-c");
+    std::fs::write(&big, [b'd'; 20]).expect("写 big");
+
+    let result = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "put", "local": local_text(&small_a), "remote": format!("{remote_dir}/a.txt") },
+            { "op": "put", "local": local_text(&small_b), "remote": format!("{remote_dir}/b.txt") },
+            { "op": "put", "local": local_text(&small_c), "remote": format!("{remote_dir}/c.txt") },
+            { "op": "put", "local": local_text(&big), "remote": format!("{remote_dir}/big.txt") },
+        ],
+    }));
+    assert_not_error(&result);
+    let payload = structured(&result);
+    assert_eq!(payload.get("succeeded"), Some(&json!(2)));
+    assert_eq!(payload.get("failed"), Some(&json!(2)));
+    let results = transfer_entries(&result);
+    assert_eq!(results[0].get("ok"), Some(&json!(true)));
+    assert_eq!(results[1].get("ok"), Some(&json!(true)));
+    assert_eq!(entry_code(&results[2]), Some("too_large"), "{}", results[2]);
+    let total_message = results[2]
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        total_message.contains("10") && total_message.contains("24"),
+        "总上限错误应说明实际大小与上限：{total_message}"
+    );
+    assert_eq!(entry_code(&results[3]), Some("too_large"), "{}", results[3]);
+    let entry_message = results[3]
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        entry_message.contains("20") && entry_message.contains("16"),
+        "单条目上限错误应说明实际大小与上限：{entry_message}"
+    );
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
 }
