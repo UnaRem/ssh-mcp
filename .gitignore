@@ -16,3 +16,6 @@ dist/
 
 # 主机的规划草稿（已被 goal 取代）
 .pi/plan/
+
+# Rust 构建产物
+target/

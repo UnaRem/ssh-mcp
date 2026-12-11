@@ -1,5 +1,7 @@
 # 领域模型（对外契约的根据）
 
+> **适用边界（2026-12-11 起）**：本文描述已归档的 Bun 实现，下文 `src/...`、`test/...` 路径均相对 [`legacy/`](../legacy/)。Rust 版的裁决见 [`docs/adr/`](adr/)。
+
 这份文件回答「为什么参数长这样」，不是用法手册（用法与正反例在 skills/ssh-mcp/SKILL.md，随安装注入；参数契约在各工具的 schema description 里）。
 改 `src/tools/*`、`src/schema.ts`、`src/envelope.ts` 之前先读这里；`test/contract.test.ts` 锁的就是这里的结论。
 

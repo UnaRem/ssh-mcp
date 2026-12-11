@@ -1,5 +1,7 @@
 # ssh-mcp
 
+> **已归档**：本 README 描述的 Bun 实现已移至 [`legacy/`](legacy/)，不再发版。Rust 重写进行中，规划见 [`.scratch/rust-daemon/plan.md`](.scratch/rust-daemon/plan.md)。
+
 给 agent 用的 Linux 远端命令执行与文件传输工具：一个跑在 stdio 上的 MCP server。
 
 它把「SSH 远程执行」收敛成一层薄桥：命令按原生 shell 写，桥只补 shell 给不了的东西——
