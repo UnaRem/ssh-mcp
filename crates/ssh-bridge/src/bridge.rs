@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::config::{SshConfig, default_config_path};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
+use crate::policy::{self, Decision, PolicyConfig, PolicyMode};
 use crate::ssh::SshPool;
 use crate::terminal::{
     DEFAULT_QUIET_MS, DEFAULT_SCREEN_LINES, DEFAULT_WAIT_TIMEOUT_MS, MAX_QUIET_MS,
@@ -128,13 +129,16 @@ struct TerminalWaitParams {
 struct SshBridge {
     terminals: TerminalPool,
     config: Arc<SshConfig>,
+    /// 策略配置在启动时加载一次；加载失败会保存错误，让每次 `terminal_exec`
+    /// 返回 `bad_input`，而不是悄悄退回默认策略。
+    policy: Arc<Result<PolicyConfig, String>>,
 }
 
 #[tool_router]
 impl SshBridge {
     #[tool(
         name = "terminal_exec",
-        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。Keywords: ssh, exec, terminal, host, cwd, timeout"
+        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。命令在发往远端前会按 shell 结构（; && || |、子 shell、命令替换）拆成原子命令做策略校验：命中内置红线或配置的黑/白名单时返回 policy_denied（带 rule 与命中的原子命令），请求不建连、不建终端、不执行；白名单模式还会校验路径沙箱，黑名单模式不做路径沙箱检查并在结果里写明。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。Keywords: ssh, exec, terminal, host, cwd, timeout, policy"
     )]
     async fn terminal_exec(
         &self,
@@ -202,9 +206,18 @@ impl SshBridge {
                 SshConfig::default()
             }
         };
+        let policy_path = policy::default_config_path();
+        let policy = match PolicyConfig::load(&policy_path) {
+            Ok(policy) => Ok(policy),
+            Err(error) => {
+                eprintln!("{error}；terminal_exec 将返回 bad_input");
+                Err(error)
+            }
+        };
         Self {
             terminals: TerminalPool::new(SshPool::new(host_key_policy, default_path())),
             config: Arc::new(config),
+            policy: Arc::new(policy),
         }
     }
 
@@ -222,6 +235,33 @@ impl SshBridge {
         let timeout_capped = requested > MAX_TIMEOUT_MS;
 
         let target = self.config.resolve(&params.host)?;
+        let policy = self
+            .policy
+            .as_ref()
+            .as_ref()
+            .map_err(|message| ToolError::BadInput(format!("{message}；拒绝执行命令")))?;
+        let connection_key = target.key();
+        let user_host = format!("{}@{}", target.user, target.host);
+        let candidates: [&str; 4] = [
+            params.host.as_str(),
+            connection_key.as_str(),
+            target.host.as_str(),
+            user_host.as_str(),
+        ];
+        let checked = policy::check(policy, &candidates, &params.command);
+        let policy_info = match checked.decision {
+            Decision::Allow => policy_result(&checked.policy),
+            Decision::Deny(denial) => {
+                return Err(ToolError::PolicyDenied {
+                    host: connection_key,
+                    rule: denial.rule,
+                    command: denial.command,
+                    detail: denial.detail,
+                    mode: checked.policy.mode.as_str().to_string(),
+                });
+            }
+        };
+
         let outcome = self
             .terminals
             .exec(
@@ -251,6 +291,7 @@ impl SshBridge {
             "connection": outcome.connection.as_str(),
             "terminal_alive": outcome.alive,
             "duration_ms": outcome.duration_ms as u64,
+            "policy": policy_info,
         }))
     }
 
@@ -450,6 +491,28 @@ impl SshBridge {
         }
         Ok(payload)
     }
+}
+
+/// 放行时随结果返回的生效策略说明。黑名单模式明确标注「未校验路径沙箱」，
+/// 避免调用方把「放行」误解成「路径已在沙箱内」。
+fn policy_result(policy: &crate::policy::EffectivePolicy) -> Value {
+    let enforced = policy.mode == PolicyMode::Whitelist;
+    let mut info = json!({
+        "mode": policy.mode.as_str(),
+        "host_override": policy.host.clone(),
+        "path_sandbox_enforced": enforced,
+    });
+    if let Some(object) = info.as_object_mut() {
+        if enforced {
+            object.insert("sandbox".to_string(), json!(&policy.sandbox));
+        } else {
+            object.insert(
+                "note".to_string(),
+                json!("黑名单模式不校验路径沙箱；静态分析不能代替沙箱隔离"),
+            );
+        }
+    }
+    info
 }
 
 fn terminal_created(info: &TerminalInfo, host: &str) -> Value {

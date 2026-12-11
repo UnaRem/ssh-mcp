@@ -43,6 +43,19 @@ pub enum ToolError {
         terminals: Vec<Value>,
     },
 
+    #[error("命令被策略拒绝：规则 {rule} 命中 {command:?}；请求未发往远端。{detail}")]
+    PolicyDenied {
+        host: String,
+        /// 命中的规则名（内置红线形如 `redline:rm-root`，配置规则用配置里的名字）。
+        rule: String,
+        /// 命中的原子命令文本。
+        command: String,
+        /// 为什么拒绝、可改用哪种合规做法。
+        detail: String,
+        /// 生效的策略模式：blacklist 或 whitelist。
+        mode: String,
+    },
+
     #[error("{0}")]
     Internal(String),
 }
@@ -56,6 +69,7 @@ impl ToolError {
             Self::AuthFailed { .. } => "auth_failed",
             Self::HostKeyMismatch { .. } => "host_key_mismatch",
             Self::UnknownTerminal { .. } => "unknown_terminal",
+            Self::PolicyDenied { .. } => "policy_denied",
             Self::Internal(_) => "internal",
         }
     }
@@ -125,6 +139,21 @@ impl ToolError {
                 object.insert("host".to_string(), json!(host));
                 object.insert("terminal".to_string(), json!(terminal));
                 object.insert("terminals".to_string(), json!(terminals));
+            }
+            Self::PolicyDenied {
+                host,
+                rule,
+                command,
+                detail,
+                mode,
+            } => {
+                object.insert("host".to_string(), json!(host));
+                object.insert("rule".to_string(), json!(rule));
+                object.insert("command".to_string(), json!(command));
+                object.insert("detail".to_string(), json!(detail));
+                object.insert("mode".to_string(), json!(mode));
+                // 明确告诉调用方：请求没有离开本机。
+                object.insert("executed".to_string(), json!(false));
             }
             Self::BadInput(_) | Self::Internal(_) => {}
         }

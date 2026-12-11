@@ -72,10 +72,24 @@ struct Mcp {
 
 impl Mcp {
     fn start(password: &str) -> Self {
-        Self::start_with_known_hosts(password, None)
+        Self::start_with(password, None, None)
     }
 
     fn start_with_known_hosts(password: &str, known_hosts_entry: Option<&str>) -> Self {
+        Self::start_with(password, known_hosts_entry, None)
+    }
+
+    /// 用自定义策略配置启动。`None` 时 `SSH_BRIDGE_CONFIG` 指向一个不存在的路径，
+    /// 保证用例不受开发机 `~/.ssh_bridge/config.toml` 的影响。
+    fn start_with_policy(password: &str, policy_config: Option<&str>) -> Self {
+        Self::start_with(password, None, policy_config)
+    }
+
+    fn start_with(
+        password: &str,
+        known_hosts_entry: Option<&str>,
+        policy_config: Option<&str>,
+    ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
             "ssh-bridge-mcp-{}-{}",
@@ -88,12 +102,21 @@ impl Mcp {
         if let Some(entry) = known_hosts_entry {
             std::fs::write(&known_hosts, entry).expect("预置 known_hosts");
         }
+        let policy_config_path = work_dir.join("policy.toml");
+        let policy_config_path = match policy_config {
+            Some(content) => {
+                std::fs::write(&policy_config_path, content).expect("写入策略配置");
+                policy_config_path
+            }
+            None => work_dir.join("policy_missing.toml"),
+        };
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_ssh-bridge"));
         command
             .env("SSH_BRIDGE_PASSWORD", password)
             .env("SSH_BRIDGE_KNOWN_HOSTS", &known_hosts)
             .env("SSH_BRIDGE_SSH_CONFIG", &ssh_config)
+            .env("SSH_BRIDGE_CONFIG", &policy_config_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -1705,4 +1728,307 @@ fn closing_terminal_interrupts_pending_wait() {
         elapsed < Duration::from_secs(5),
         "关闭应立刻打断等待，而不是等到 8000ms 上限：{elapsed:?}"
     );
+}
+
+/// 策略拒绝必须是工具错误，并带规则名、命中命令与「未执行」标记。
+fn assert_policy_denied<'a>(result: &'a Value, rule: &str) -> &'a Value {
+    assert_eq!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "策略拒绝必须是工具错误：{result}"
+    );
+    let payload = structured(result);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("policy_denied"),
+        "错误码应为 policy_denied：{payload}"
+    );
+    assert_eq!(
+        payload.get("rule").and_then(Value::as_str),
+        Some(rule),
+        "命中的规则名不对：{payload}"
+    );
+    assert_eq!(
+        payload.get("executed"),
+        Some(&json!(false)),
+        "被拒命令不能执行：{payload}"
+    );
+    assert!(
+        payload
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty()),
+        "拒绝结果应回报命中的原子命令：{payload}"
+    );
+    payload
+}
+
+fn policy_of(result: &Value) -> &Value {
+    structured(result)
+        .get("policy")
+        .unwrap_or_else(|| panic!("执行结果应带 policy 说明：{result}"))
+}
+
+#[test]
+fn policy_rejection_has_no_side_effect_and_creates_no_terminal() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let marker = format!("/tmp/ssh-bridge-policy-marker-{}", std::process::id());
+    let compound = format!("echo ok > {marker} && rm -rf /");
+
+    let denied = mcp.exec(&host, &compound, None);
+    let payload = assert_policy_denied(&denied, "redline:rm-root");
+    assert_eq!(
+        payload
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::trim),
+        Some("rm -rf /"),
+        "应回报命中的原子单元，而不是整条命令：{payload}"
+    );
+
+    // 被拒绝时连终端都不应建立：请求没有离开本机。
+    let listing = mcp.manage(&host, "list", None, None);
+    assert_not_error(&listing);
+    assert_eq!(
+        structured(&listing)
+            .get("terminals")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0),
+        "被拒请求不应创建终端：{listing}"
+    );
+
+    // 清理后重发同一条复合命令，并验证前半个 echo 也没有执行。
+    assert_not_error(&mcp.exec(&host, &format!("rm -f {marker}"), None));
+    let denied = mcp.exec(&host, &compound, None);
+    assert_policy_denied(&denied, "redline:rm-root");
+    let check = mcp.exec(&host, &format!("test -e {marker}"), None);
+    assert_not_error(&check);
+    assert_eq!(
+        structured(&check).get("last_exit_code"),
+        Some(&json!(1)),
+        "echo 部分不能执行：标记文件不应存在"
+    );
+}
+
+#[test]
+fn builtin_redlines_reject_destructive_commands() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let cases = [
+        ("mkfs.ext4 /dev/null", "redline:mkfs"),
+        ("ip addr del 1.2.3.4/24 dev eth0", "redline:network-down"),
+        ("iptables -F", "redline:network-down"),
+        ("shutdown -h now", "redline:power"),
+        ("systemctl stop ssh", "redline:ssh-service"),
+        (
+            "dd if=/dev/zero of=/dev/sda bs=1",
+            "redline:dd-device-write",
+        ),
+        ("cat /etc/shadow", "redline:shadow-read"),
+        ("cat ~/.ssh/id_rsa", "redline:private-key-read"),
+        ("echo ok && rm -rf /", "redline:rm-root"),
+        ("echo $(rm -rf /)", "redline:rm-root"),
+        ("bash -c 'rm -rf /'", "redline:rm-root"),
+    ];
+    for (command, rule) in cases {
+        let result = mcp.exec(&host, command, None);
+        assert_policy_denied(&result, rule);
+    }
+}
+
+#[test]
+fn quoted_operators_do_not_split_commands_or_trigger_policy() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    let result = mcp.exec(
+        &target.spec(),
+        "printf '%s\\n' 'a; b && c' \"d; e && f\" '(rm -rf /)' '`shutdown now`'",
+        None,
+    );
+    assert_not_error(&result);
+    assert_eq!(
+        stdout_of(&result),
+        "a; b && c\nd; e && f\n(rm -rf /)\n`shutdown now`\n"
+    );
+    assert_eq!(structured(&result).get("last_exit_code"), Some(&json!(0)));
+}
+
+const WHITELIST_POLICY: &str = r#"
+mode = "whitelist"
+sandbox = ["/tmp"]
+
+[[allow]]
+command = "echo"
+
+[[allow]]
+command = "cat"
+
+[[allow]]
+command = "ls"
+"#;
+
+#[test]
+fn whitelist_allows_listed_commands_and_rejects_dynamic_constructs() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start_with_policy(&target.password, Some(WHITELIST_POLICY));
+    mcp.initialize();
+    let host = target.spec();
+
+    let allowed = mcp.exec(&host, "echo hi", None);
+    assert_not_error(&allowed);
+    assert_eq!(stdout_of(&allowed), "hi\n");
+    let policy = policy_of(&allowed);
+    assert_eq!(
+        policy.get("mode").and_then(Value::as_str),
+        Some("whitelist")
+    );
+    assert_eq!(
+        policy.get("path_sandbox_enforced"),
+        Some(&json!(true)),
+        "白名单模式应声明路径沙箱生效：{policy}"
+    );
+    assert_eq!(
+        policy
+            .get("sandbox")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+
+    assert_not_error(&mcp.exec(&host, "ls /tmp", None));
+    assert_not_error(&mcp.exec(&host, "cat /tmp/does-not-exist-policy", None));
+
+    assert_policy_denied(&mcp.exec(&host, "cat /etc/hosts", None), "sandbox:outside");
+    assert_policy_denied(&mcp.exec(&host, "ls /", None), "sandbox:outside");
+    assert_policy_denied(
+        &mcp.exec(&host, "cat ../etc/passwd", None),
+        "sandbox:outside",
+    );
+    assert_policy_denied(
+        &mcp.exec(&host, "echo hi > /etc/policy-out", None),
+        "sandbox:outside",
+    );
+    assert_policy_denied(&mcp.exec(&host, "bash -c 'ls'", None), "dynamic:shell-c");
+    assert_policy_denied(
+        &mcp.exec(&host, "echo $(whoami)", None),
+        "dynamic:command-substitution",
+    );
+    assert_policy_denied(&mcp.exec(&host, "eval 'ls'", None), "dynamic:eval");
+    assert_policy_denied(
+        &mcp.exec(&host, "cat $HOME/.bashrc", None),
+        "dynamic:argument",
+    );
+    assert_policy_denied(
+        &mcp.exec(&host, "systemctl status ssh", None),
+        "whitelist:not-allowed",
+    );
+}
+
+#[test]
+fn blacklist_mode_reports_that_path_sandbox_is_not_enforced() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    // 只给 sandbox、不切模式：仍是默认黑名单，sandbox 不生效。
+    let mut mcp = Mcp::start_with_policy(&target.password, Some("sandbox = [\"/tmp\"]\n"));
+    mcp.initialize();
+
+    let result = mcp.exec(&target.spec(), "cat /etc/hosts", None);
+    assert_not_error(&result);
+    assert_eq!(
+        structured(&result).get("last_exit_code"),
+        Some(&json!(0)),
+        "黑名单模式不因路径在沙箱外而拒绝：{result}"
+    );
+    let policy = policy_of(&result);
+    assert_eq!(
+        policy.get("mode").and_then(Value::as_str),
+        Some("blacklist")
+    );
+    assert_eq!(
+        policy.get("path_sandbox_enforced"),
+        Some(&json!(false)),
+        "黑名单模式不能声称校验了路径沙箱：{policy}"
+    );
+    assert!(
+        policy
+            .get("note")
+            .and_then(Value::as_str)
+            .is_some_and(|note| note.contains("不校验路径沙箱")),
+        "结果应明确说明未校验路径沙箱：{policy}"
+    );
+}
+
+#[test]
+fn ordinary_command_still_carries_policy_summary() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    let result = mcp.exec(&target.spec(), "echo hi", None);
+    assert_not_error(&result);
+    assert_eq!(stdout_of(&result), "hi\n");
+    let policy = policy_of(&result);
+    assert_eq!(
+        policy.get("mode").and_then(Value::as_str),
+        Some("blacklist")
+    );
+    assert_eq!(policy.get("path_sandbox_enforced"), Some(&json!(false)));
+}
+
+#[test]
+fn invalid_policy_config_is_bad_input() {
+    // 不依赖靶机：策略配置在解析 host 之后、建连之前就拒绝。
+    let mut mcp = Mcp::start_with_policy("unused", Some("mode = \"allow-everything\"\n"));
+    mcp.initialize();
+    let result = mcp.exec("bridge@example.invalid:22", "echo hi", None);
+    assert_eq!(result.get("isError").and_then(Value::as_bool), Some(true));
+    let payload = structured(&result);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("bad_input"),
+        "配置错误应是 bad_input：{payload}"
+    );
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .expect("bad_input 应带 message");
+    assert!(message.contains("mode"), "错误应指出出错的字段：{message}");
+    assert!(
+        message.contains("policy.toml"),
+        "错误应指出配置文件：{message}"
+    );
+    drop(mcp);
+
+    let mut mcp = Mcp::start_with_policy("unused", Some("mode = \"whitelist\"\nsandbox = [\n"));
+    mcp.initialize();
+    let result = mcp.exec("bridge@example.invalid:22", "echo hi", None);
+    let payload = structured(&result);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("bad_input")
+    );
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .expect("bad_input 应带 message");
+    assert!(message.contains("line"), "TOML 语法错误应带行号：{message}");
 }

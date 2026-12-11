@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod config;
 pub mod error;
 pub mod known_hosts;
+pub mod policy;
 mod screen;
 pub mod ssh;
 pub mod terminal;
