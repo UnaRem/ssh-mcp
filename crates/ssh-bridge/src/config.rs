@@ -104,16 +104,30 @@ pub struct SshConfig {
 impl SshConfig {
     /// 读取配置文件；文件不存在按空配置处理。
     pub fn load(path: &Path) -> io::Result<Self> {
-        let content = match std::fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        Ok(Self::parse(&content))
+        Ok(Self::load_with_diagnostics(path)?.0)
     }
 
-    /// 从文本解析。公开给测试与后续 `--check-config` 复用。
+    /// 读取配置并返回被容错解析忽略的行，供 `--check-config` 提示。
+    /// 文件不存在返回空配置与空诊断。
+    pub fn load_with_diagnostics(path: &Path) -> io::Result<(Self, Vec<String>)> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok((Self::default(), Vec::new()));
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self::parse_with_diagnostics(&content))
+    }
+
+    /// 从文本解析。公开给测试与 `--check-config` 复用。
     pub fn parse(content: &str) -> Self {
+        Self::parse_with_diagnostics(content).0
+    }
+
+    /// 解析并收集容错项：非法 `Port` 与没有模式的 `Host` 会被忽略，这里逐条记下来。
+    pub fn parse_with_diagnostics(content: &str) -> (Self, Vec<String>) {
+        let mut diagnostics: Vec<String> = Vec::new();
         let mut blocks: Vec<HostBlock> = Vec::new();
         // 文件开头到第一个 Host 之间的选项属于隐含的 `Host *` 块。
         let mut current = HostBlock {
@@ -121,7 +135,8 @@ impl SshConfig {
             ..HostBlock::default()
         };
 
-        for raw_line in content.lines() {
+        for (index, raw_line) in content.lines().enumerate() {
+            let line_number = index + 1;
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -130,9 +145,13 @@ impl SshConfig {
                 continue;
             };
             if keyword.eq_ignore_ascii_case("host") {
+                let patterns = split_words(value);
+                if patterns.is_empty() {
+                    diagnostics.push(format!("第 {line_number} 行 Host 没有任何模式，该块被忽略"));
+                }
                 blocks.push(std::mem::take(&mut current));
                 current = HostBlock {
-                    patterns: split_words(value),
+                    patterns,
                     ..HostBlock::default()
                 };
                 continue;
@@ -149,11 +168,13 @@ impl SshConfig {
             match keyword.to_ascii_lowercase().as_str() {
                 "hostname" => current.hostname = Some(unquote(value)),
                 "user" => current.user = Some(unquote(value)),
-                "port" => {
-                    if let Ok(port) = u16::from_str(value.trim()) {
-                        current.port = Some(port);
-                    }
-                }
+                "port" => match u16::from_str(value.trim()) {
+                    Ok(port) => current.port = Some(port),
+                    Err(_) => diagnostics.push(format!(
+                        "第 {line_number} 行 Port {:?} 不是合法端口（0..=65535），该行被忽略",
+                        value.trim()
+                    )),
+                },
                 "identityfile" => {
                     current
                         .identity_files
@@ -164,7 +185,7 @@ impl SshConfig {
         }
         blocks.push(current);
         blocks.retain(|block| !block.patterns.is_empty());
-        Self { blocks }
+        (Self { blocks }, diagnostics)
     }
 
     /// 可用于报错清单的别名：排除通配模式与否定模式。
@@ -498,5 +519,30 @@ Host *
     fn wildcard_does_not_make_unknown_host_known() {
         let config = SshConfig::parse(SAMPLE);
         assert!(config.resolve("random.example").is_err());
+    }
+
+    #[test]
+    fn diagnostics_report_ignored_port_and_empty_host() {
+        let (config, diagnostics) = SshConfig::parse_with_diagnostics(
+            "Host broken-port\n    Port not-a-number\n\nHost\n    HostName nowhere\n",
+        );
+        assert_eq!(
+            diagnostics.len(),
+            2,
+            "两条被忽略的行都应记录：{diagnostics:?}"
+        );
+        assert!(
+            diagnostics[0].contains("Port") && diagnostics[0].contains("not-a-number"),
+            "非法端口应带行号与原文：{diagnostics:?}"
+        );
+        assert!(
+            diagnostics[1].contains("Host") && diagnostics[1].contains("模式"),
+            "空 Host 应被记录：{diagnostics:?}"
+        );
+        assert_eq!(
+            config.aliases(),
+            vec!["broken-port".to_string()],
+            "空 Host 块被丢弃，带模式的块仍是有效别名"
+        );
     }
 }

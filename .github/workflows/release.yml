@@ -1,0 +1,214 @@
+# 版本号变更即发布：push 到 main 时读 Cargo.toml 的 [workspace.package] version，
+# tag v<version> 已存在就整段跳过；否则两平台各自过闸门、编 release、离线自检、压 zip，
+# 最后由同一个 Release 挂上「带版本号」与「固定名」两类资产。
+#
+# 关键约束（与 legacy 版发布流程一致）：
+#   1) 版本号只来自 Cargo.toml（workspace.package.version），tag 由 CI 创建，
+#      保证 tag ↔ commit ↔ 二进制里的版本三者对应；
+#   2) 构建成功不代表产物可用：每个平台的 release 二进制都必须真跑一遍
+#      `--check-config`（离线、指向临时空配置），并核对 --version；
+#   3) 固定名资产 ssh-bridge-windows-x64.zip / ssh-bridge-linux-x64.zip 与带版本号的
+#      zip 挂在同一个 Release 里，因此 releases/latest/download/<固定名> 永远指向最新版。
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    name: 版本判定
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 需要查远端已有 tag
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: v<version> 已存在就跳过
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 版本号唯一来源：cargo metadata 解析 Cargo.toml 的 workspace.package.version
+          ver=$(cargo metadata --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; data=json.load(sys.stdin); print(next(p["version"] for p in data["packages"] if p["name"] == "ssh-bridge"))')
+          echo "Cargo.toml 的版本：$ver"
+          # --exit-code：0=匹配到 tag，2=没有匹配；其它退出码是查询失败，不能当成「没发过」。
+          set +e
+          git ls-remote --tags --exit-code origin "refs/tags/v$ver" >/dev/null 2>&1
+          status=$?
+          set -e
+          case "$status" in
+            0)
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              echo "tag v$ver 已存在：版本号没变，本次不发版。"
+              ;;
+            2)
+              echo "should_release=true" >> "$GITHUB_OUTPUT"
+              echo "version=$ver" >> "$GITHUB_OUTPUT"
+              echo "tag v$ver 不存在：构建两平台产物，并在本 commit 创建 tag。"
+              ;;
+            *)
+              echo "查询远端 tag 失败（git ls-remote 退出码 $status），不发布。"
+              exit 1
+              ;;
+          esac
+
+  build:
+    name: 构建并自检（${{ matrix.platform }}）
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            platform: windows-x64
+          - os: ubuntu-22.04
+            platform: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 格式
+        run: cargo fmt --all -- --check
+
+      - name: 静态检查
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # 集成用例缺 SSH_BRIDGE_TEST_* 时自动跳过，CI 不依赖靶机。
+      - name: 测试
+        run: cargo test --workspace
+
+      - name: 编译 release
+        run: cargo build --release -p ssh-bridge
+
+      - name: 产物自检（Linux：离线、临时空配置）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.version.outputs.version }}"
+          test "$(./target/release/ssh-bridge --version)" = "ssh-bridge $ver" \
+            || { echo "产物版本与 tag 不一致"; exit 1; }
+          dir="$RUNNER_TEMP/ssh-bridge-check"
+          mkdir -p "$dir"
+          : > "$dir/config.toml"
+          common() {
+            SSH_BRIDGE_AUDIT="$dir/audit.jsonl" \
+            SSH_BRIDGE_SCROLLBACK_DIR="$dir/scrollback" \
+            SSH_BRIDGE_LOCAL_CONFIG="$dir/credentials-missing.toml" \
+            SSH_BRIDGE_SSH_CONFIG="$dir/ssh_config-missing" \
+            SSH_BRIDGE_WEB_PORT=0 \
+              "$@"
+          }
+          echo "== 临时空配置 =="
+          common env SSH_BRIDGE_CONFIG="$dir/config.toml" ./target/release/ssh-bridge --check-config
+          echo "== 随包示例配置 =="
+          common env SSH_BRIDGE_CONFIG=crates/ssh-bridge/config.example.toml ./target/release/ssh-bridge --check-config
+
+      - name: 产物自检（Windows：离线、临时空配置）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $ver = "${{ needs.version.outputs.version }}"
+          $reported = & "target/release/ssh-bridge.exe" --version
+          if ($reported -ne "ssh-bridge $ver") { throw "产物版本与 tag 不一致：$reported" }
+          $dir = Join-Path $env:RUNNER_TEMP "ssh-bridge-check"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $env:SSH_BRIDGE_CONFIG = Join-Path $dir "config.toml"
+          Set-Content -Path $env:SSH_BRIDGE_CONFIG -Value "" -NoNewline
+          $env:SSH_BRIDGE_AUDIT = Join-Path $dir "audit.jsonl"
+          $env:SSH_BRIDGE_SCROLLBACK_DIR = Join-Path $dir "scrollback"
+          $env:SSH_BRIDGE_LOCAL_CONFIG = Join-Path $dir "credentials-missing.toml"
+          $env:SSH_BRIDGE_SSH_CONFIG = Join-Path $dir "ssh_config-missing"
+          $env:SSH_BRIDGE_WEB_PORT = "0"
+          Write-Host "== 临时空配置 =="
+          & "target/release/ssh-bridge.exe" --check-config
+          if ($LASTEXITCODE -ne 0) { throw "空配置自检失败（退出码 $LASTEXITCODE）" }
+          Write-Host "== 随包示例配置 =="
+          $env:SSH_BRIDGE_CONFIG = "crates/ssh-bridge/config.example.toml"
+          & "target/release/ssh-bridge.exe" --check-config
+          if ($LASTEXITCODE -ne 0) { throw "示例配置自检失败（退出码 $LASTEXITCODE）" }
+
+      - name: 打包 zip（含二进制与最小配置示例）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.version.outputs.version }}"
+          mkdir -p dist
+          zip -j "dist/ssh-bridge-$ver-linux-x64.zip" \
+            target/release/ssh-bridge crates/ssh-bridge/config.example.toml
+          cp "dist/ssh-bridge-$ver-linux-x64.zip" dist/ssh-bridge-linux-x64.zip
+          ls -lh dist/*.zip
+
+      - name: 打包 zip（含二进制与最小配置示例）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $ver = "${{ needs.version.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/ssh-bridge-$ver-windows-x64.zip"
+          Compress-Archive -Path "target/release/ssh-bridge.exe", "crates/ssh-bridge/config.example.toml" `
+            -DestinationPath $zip -Force
+          Copy-Item $zip "dist/ssh-bridge-windows-x64.zip" -Force
+          Get-ChildItem dist/*.zip | ForEach-Object { "{0}  {1:N1} MiB" -f $_.Name, ($_.Length / 1MB) }
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-bridge-${{ matrix.platform }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: 发布 Release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 校验两类资产都在
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          for name in ssh-bridge-windows-x64.zip ssh-bridge-linux-x64.zip; do
+            test -f "dist/$name" || { echo "缺少固定名资产 $name"; exit 1; }
+          done
+          ver="${{ needs.version.outputs.version }}"
+          for name in "ssh-bridge-$ver-windows-x64.zip" "ssh-bridge-$ver-linux-x64.zip"; do
+            test -f "dist/$name" || { echo "缺少带版本号资产 $name"; exit 1; }
+          done
+
+      - name: 创建 tag 并挂 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: ssh-bridge v${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          files: dist/*.zip

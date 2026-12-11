@@ -1,0 +1,20 @@
+# ssh-bridge 最小配置示例：复制到 ~/.ssh_bridge/config.toml 后按需修改。
+# 所有字段都有默认值，只保留要改的段即可；完整字段与语义见 README「配置」。
+# 本文件随 Release 的 zip 一起分发，`ssh-bridge --check-config` 可用于自检。
+
+# 全局默认策略：blacklist（默认）| whitelist
+mode = "blacklist"
+
+# 审计日志（可选）：默认 ~/.ssh_bridge/audit.jsonl、8 MiB 轮转。
+[audit]
+max_bytes = 8388608
+
+# 回看缓冲（可选）：内存里每个流保留的行数，溢出追加到 spill_dir。
+[scrollback]
+max_lines = 10000
+
+# 本地 Web 观察页（可选）：默认开启并只监听回环；没有鉴权，不要改成公网地址。
+[web]
+enabled = true
+bind = "127.0.0.1"
+port = 9527

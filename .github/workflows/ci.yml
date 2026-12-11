@@ -1,4 +1,5 @@
-# 两平台闸门：格式、clippy、测试。容器靶机在 02 的票里接入，本期不依赖网络。
+# 两平台闸门：格式、clippy、测试，外加 release 前的产物自检冒烟。
+# 集成用例缺 SSH_BRIDGE_TEST_* 时自动跳过，CI 不依赖靶机与网络。
 name: CI
 
 on:
@@ -30,3 +31,42 @@ jobs:
 
       - name: 测试
         run: cargo test --workspace
+
+      - name: 编译（供离线自检使用）
+        run: cargo build -p ssh-bridge
+
+      # 与 Release 的产物自检同一条路径：空配置起步、全部覆盖指向临时目录、
+      # 不连远端、不启动观察页、不落盘。
+      - name: 离线自检 --check-config（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ssh-bridge-check"
+          mkdir -p "$dir"
+          : > "$dir/config.toml"
+          SSH_BRIDGE_CONFIG="$dir/config.toml" \
+          SSH_BRIDGE_AUDIT="$dir/audit.jsonl" \
+          SSH_BRIDGE_SCROLLBACK_DIR="$dir/scrollback" \
+          SSH_BRIDGE_LOCAL_CONFIG="$dir/credentials-missing.toml" \
+          SSH_BRIDGE_SSH_CONFIG="$dir/ssh_config-missing" \
+          SSH_BRIDGE_WEB_PORT=0 \
+            ./target/debug/ssh-bridge --check-config
+
+      - name: 离线自检 --check-config（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          $dir = Join-Path $env:RUNNER_TEMP "ssh-bridge-check"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $env:SSH_BRIDGE_CONFIG = Join-Path $dir "config.toml"
+          Set-Content -Path $env:SSH_BRIDGE_CONFIG -Value "" -NoNewline
+          $env:SSH_BRIDGE_AUDIT = Join-Path $dir "audit.jsonl"
+          $env:SSH_BRIDGE_SCROLLBACK_DIR = Join-Path $dir "scrollback"
+          $env:SSH_BRIDGE_LOCAL_CONFIG = Join-Path $dir "credentials-missing.toml"
+          $env:SSH_BRIDGE_SSH_CONFIG = Join-Path $dir "ssh_config-missing"
+          $env:SSH_BRIDGE_WEB_PORT = "0"
+          & "target/debug/ssh-bridge.exe" --check-config
+          if ($LASTEXITCODE -ne 0) { throw "离线自检失败（退出码 $LASTEXITCODE）" }

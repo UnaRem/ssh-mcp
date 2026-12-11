@@ -230,6 +230,11 @@ impl CredentialsFile {
         Ok(Self { hosts })
     }
 
+    /// 登记的主机数；`--check-config` 用它打印结论，不暴露任何口令。
+    pub fn host_count(&self) -> usize {
+        self.hosts.len()
+    }
+
     /// 按候选主机名查找条目；候选按调用方给出的顺序匹配，命中第一个即返回。
     pub fn lookup(&self, candidates: &[&str]) -> Option<&HostCredential> {
         for candidate in candidates {

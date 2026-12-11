@@ -258,6 +258,16 @@ pub struct PolicyConfig {
     protected: Vec<ProtectedPath>,
 }
 
+/// 配置概览：只用于 `--check-config` 的结论行，不暴露规则内容。
+#[derive(Debug, Clone, Copy)]
+pub struct PolicySummary {
+    pub mode: PolicyMode,
+    pub sandbox_count: usize,
+    pub allow_count: usize,
+    pub redline_count: usize,
+    pub host_count: usize,
+}
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         let mut config = Self {
@@ -517,6 +527,17 @@ impl PolicyConfig {
     /// 审计日志的位置与轮转阈值。
     pub fn audit(&self) -> &AuditSettings {
         &self.audit
+    }
+
+    /// 配置概览：给 `--check-config` 打印一行结论用。
+    pub fn summary(&self) -> PolicySummary {
+        PolicySummary {
+            mode: self.mode,
+            sandbox_count: self.sandbox.len(),
+            allow_count: self.allow.len(),
+            redline_count: self.redlines.len(),
+            host_count: self.hosts.len(),
+        }
     }
 
     /// 回看缓冲的内存上限与落盘目录。

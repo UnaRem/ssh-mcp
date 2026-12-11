@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod bridge;
+pub mod check;
 pub mod config;
 pub mod credentials;
 pub mod error;
