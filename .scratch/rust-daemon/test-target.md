@@ -29,8 +29,15 @@ wsl -d Ubuntu-24.04 -u root -- bash -lc '
 （WSL2 的 localhost 转发把 WSL 里的监听映射到 Windows 回环）。
 
 注意：WSL 的 VM 在没有前台进程后约 8 秒自动关机，`127.0.0.1:2222` 的转发会随之消失，测试表现为
-`connect_failed` / `os error 10061`。跑测试前必须有一个长存进程占住 VM，例如后台执行
-`wsl -d Ubuntu-24.04 -- bash -lc 'exec sleep infinity'`，并确认端口可达。这是靶机环境问题，不是被测代码的缺陷。
+`connect_failed` / `os error 10061`。跑测试时用一个**有界的、脱离的**保活进程，不要用无限期后台任务：
+
+```sh
+nohup wsl.exe -d Ubuntu-24.04 -- bash -lc 'sleep 120' >/dev/null 2>&1 & disown
+wsl.exe -d Ubuntu-24.04 -u root -- bash -lc 'systemctl restart ssh'
+```
+
+`sleep 120` 覆盖一次完整测试（约 35 秒）后自行退出；无限期的 `exec sleep infinity` 会被宿主当成永不结束的任务，
+界面上一直显示「处理中」。这是靶机环境问题，不是被测代码的缺陷。
 
 ## CI 对齐
 
