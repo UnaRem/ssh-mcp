@@ -1,0 +1,6 @@
+[package]
+name = "ssh-bridge"
+description = "面向桌面编码 agent 的常驻 SSH 桥：多主机、多终端、策略闸门与可观察的远端执行"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
