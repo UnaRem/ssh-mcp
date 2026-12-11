@@ -35,6 +35,14 @@ pub enum ToolError {
         strict_unknown: bool,
     },
 
+    #[error("未知终端 {terminal:?}（主机 {host}）")]
+    UnknownTerminal {
+        host: String,
+        terminal: String,
+        /// 当前活动终端清单，便于调用方改选。
+        terminals: Vec<Value>,
+    },
+
     #[error("{0}")]
     Internal(String),
 }
@@ -47,6 +55,7 @@ impl ToolError {
             Self::ConnectFailed { .. } => "connect_failed",
             Self::AuthFailed { .. } => "auth_failed",
             Self::HostKeyMismatch { .. } => "host_key_mismatch",
+            Self::UnknownTerminal { .. } => "unknown_terminal",
             Self::Internal(_) => "internal",
         }
     }
@@ -107,6 +116,15 @@ impl ToolError {
                         )),
                     );
                 }
+            }
+            Self::UnknownTerminal {
+                host,
+                terminal,
+                terminals,
+            } => {
+                object.insert("host".to_string(), json!(host));
+                object.insert("terminal".to_string(), json!(terminal));
+                object.insert("terminals".to_string(), json!(terminals));
             }
             Self::BadInput(_) | Self::Internal(_) => {}
         }

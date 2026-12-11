@@ -8,12 +8,23 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+static NETWORK_SLOT: OnceLock<Mutex<()>> = OnceLock::new();
+
+/// 靶机（WSL 里的 sshd）默认 MaxStartups 很低：十几个测试进程同时握手会被随机重置。
+/// 集成用例按进程串行，避免把靶机的连接限流误判成桥的缺陷。
+fn network_slot() -> MutexGuard<'static, ()> {
+    NETWORK_SLOT
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 struct TestTarget {
     host: String,
@@ -52,6 +63,8 @@ struct Mcp {
     lines: Receiver<String>,
     next_id: u64,
     work_dir: PathBuf,
+    /// 靶机连接串行槽，随 MCP 进程一起释放。
+    _network: MutexGuard<'static, ()>,
 }
 
 impl Mcp {
@@ -60,6 +73,7 @@ impl Mcp {
     }
 
     fn start_with_known_hosts(password: &str, known_hosts_entry: Option<&str>) -> Self {
+        let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
             "ssh-bridge-mcp-{}-{}",
             std::process::id(),
@@ -104,6 +118,7 @@ impl Mcp {
             lines,
             next_id: 1,
             work_dir,
+            _network: network,
         }
     }
 
@@ -147,11 +162,43 @@ impl Mcp {
     }
 
     fn exec(&mut self, host: &str, command: &str, timeout_ms: Option<u64>) -> Value {
+        self.exec_on(host, None, command, timeout_ms)
+    }
+
+    /// 在指定终端上执行；`terminal` 为 None 时落到默认终端。
+    fn exec_on(
+        &mut self,
+        host: &str,
+        terminal: Option<&str>,
+        command: &str,
+        timeout_ms: Option<u64>,
+    ) -> Value {
         let mut arguments = json!({ "host": host, "command": command });
+        if let Some(terminal) = terminal {
+            arguments["terminal"] = json!(terminal);
+        }
         if let Some(timeout_ms) = timeout_ms {
             arguments["timeout_ms"] = json!(timeout_ms);
         }
         self.call("terminal_exec", arguments)
+    }
+
+    /// 调 `terminal` 工具：op 决定哪些可选参数有意义。
+    fn manage(
+        &mut self,
+        host: &str,
+        op: &str,
+        label: Option<&str>,
+        terminal: Option<&str>,
+    ) -> Value {
+        let mut arguments = json!({ "host": host, "op": op });
+        if let Some(label) = label {
+            arguments["label"] = json!(label);
+        }
+        if let Some(terminal) = terminal {
+            arguments["terminal"] = json!(terminal);
+        }
+        self.call("terminal", arguments)
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
@@ -226,21 +273,67 @@ fn tool_contract_is_served_over_stdio() {
         .filter_map(|tool| tool.get("name").and_then(Value::as_str))
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["terminal_exec"], "工具名集合被锁死");
+    assert_eq!(names, ["terminal", "terminal_exec"], "工具名集合被锁死");
 
-    let schema = tools[0].get("inputSchema").expect("工具应带 inputSchema");
+    let exec = tool_by_name(tools, "terminal_exec");
+    let schema = exec.get("inputSchema").expect("工具应带 inputSchema");
     let properties = schema
         .get("properties")
         .and_then(Value::as_object)
         .expect("inputSchema 应有 properties");
     let mut parameter_names: Vec<&str> = properties.keys().map(String::as_str).collect();
     parameter_names.sort_unstable();
-    assert_eq!(parameter_names, ["command", "host", "timeout_ms"]);
+    assert_eq!(
+        parameter_names,
+        ["command", "host", "terminal", "timeout_ms"]
+    );
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("inputSchema 应有 required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["command", "host"]);
     assert_eq!(
         schema.get("additionalProperties"),
         Some(&Value::Bool(false)),
         "未知参数必须在 schema 层被拒绝"
     );
+
+    let terminal = tool_by_name(tools, "terminal");
+    let schema = terminal
+        .get("inputSchema")
+        .expect("terminal 工具应带 inputSchema");
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("terminal inputSchema 应有 properties");
+    let mut parameter_names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    parameter_names.sort_unstable();
+    assert_eq!(parameter_names, ["host", "label", "op", "terminal"]);
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("terminal inputSchema 应有 required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["host", "op"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "未知参数必须在 schema 层被拒绝"
+    );
+}
+
+fn tool_by_name<'a>(tools: &'a [Value], name: &str) -> &'a Value {
+    tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+        .unwrap_or_else(|| panic!("tools/list 缺少工具 {name}"))
 }
 
 #[test]
@@ -277,6 +370,333 @@ fn unknown_parameter_is_rejected_and_unknown_host_lists_aliases() {
     assert!(
         payload.get("hosts").and_then(Value::as_array).is_some(),
         "未知主机应返回可用别名清单：{payload}"
+    );
+
+    let rejected = mcp.call(
+        "terminal",
+        json!({
+            "host": "127.0.0.1",
+            "op": "list",
+            "unexpected": true
+        }),
+    );
+    assert_eq!(
+        rejected.get("isError").and_then(Value::as_bool),
+        Some(true),
+        "terminal 的未知参数必须被拒绝：{rejected}"
+    );
+}
+
+/// 取 `structuredContent` 里的 stdout。
+fn stdout_of(result: &Value) -> &str {
+    structured(result)
+        .get("stdout")
+        .and_then(Value::as_str)
+        .expect("结果应带 stdout")
+}
+
+fn assert_ok(result: &Value) {
+    assert_not_error(result);
+    assert_eq!(
+        structured(result).get("ok").and_then(Value::as_bool),
+        Some(true),
+        "结果应标记 ok：{result}"
+    );
+}
+
+/// 执行 create 并取回分配的终端 id。
+fn created_id(result: &Value) -> String {
+    assert_ok(result);
+    structured(result)
+        .get("terminal")
+        .and_then(Value::as_str)
+        .expect("create 应返回终端 id")
+        .to_string()
+}
+
+fn is_error(result: &Value) -> bool {
+    result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+#[test]
+fn default_terminal_keeps_cwd_between_calls() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    let moved = mcp.exec(&target.spec(), "cd /tmp", None);
+    assert_not_error(&moved);
+    let moved_payload = structured(&moved);
+    assert_eq!(
+        moved_payload.get("terminal").and_then(Value::as_str),
+        Some("main"),
+        "省略 terminal 应落到默认终端：{moved_payload}"
+    );
+    assert_eq!(
+        moved_payload.get("pwd").and_then(Value::as_str),
+        Some("/tmp"),
+        "状态头的 pwd 应来自哨兵的 $PWD：{moved_payload}"
+    );
+
+    let read_back = mcp.exec(&target.spec(), "pwd", None);
+    assert_not_error(&read_back);
+    assert_eq!(
+        stdout_of(&read_back),
+        "/tmp\n",
+        "默认终端免 cd：第二条命令应继承上一条的目录"
+    );
+    let payload = structured(&read_back);
+    assert_eq!(payload.get("last_exit_code"), Some(&json!(0)));
+    assert_eq!(payload.get("state").and_then(Value::as_str), Some("IDLE"));
+}
+
+#[test]
+fn terminals_keep_independent_directories() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let first = created_id(&mcp.manage(&host, "create", Some("build"), None));
+    let second = created_id(&mcp.manage(&host, "create", None, None));
+    assert_ne!(first, second, "两个终端应有不同的 id");
+
+    assert_not_error(&mcp.exec_on(&host, Some(&first), "cd /tmp", None));
+    assert_not_error(&mcp.exec_on(&host, Some(&second), "cd /", None));
+
+    let first_pwd = mcp.exec_on(&host, Some(&first), "pwd", None);
+    assert_not_error(&first_pwd);
+    assert_eq!(stdout_of(&first_pwd), "/tmp\n");
+    assert_eq!(
+        structured(&first_pwd).get("pwd").and_then(Value::as_str),
+        Some("/tmp")
+    );
+
+    let second_pwd = mcp.exec_on(&host, Some(&second), "pwd", None);
+    assert_not_error(&second_pwd);
+    assert_eq!(stdout_of(&second_pwd), "/\n");
+    assert_eq!(
+        structured(&second_pwd).get("pwd").and_then(Value::as_str),
+        Some("/")
+    );
+
+    // 默认终端没参与上面的 cd，不应串台到 /tmp。
+    let default_pwd = mcp.exec(&host, "pwd", None);
+    assert_not_error(&default_pwd);
+    assert_eq!(
+        structured(&default_pwd)
+            .get("terminal")
+            .and_then(Value::as_str),
+        Some("main")
+    );
+    assert_ne!(stdout_of(&default_pwd), "/tmp\n");
+}
+
+#[test]
+fn omitted_terminal_lands_on_default_and_named_terminal_stays_isolated() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let named = created_id(&mcp.manage(&host, "create", None, Some("probe")));
+    assert_eq!(named, "probe");
+
+    let exported = mcp.exec_on(&host, Some(&named), "export BRIDGE_PROBE=probe", None);
+    assert_not_error(&exported);
+
+    let on_named = mcp.exec_on(
+        &host,
+        Some(&named),
+        "printf '%s\\n' \"$BRIDGE_PROBE\"",
+        None,
+    );
+    assert_not_error(&on_named);
+    assert_eq!(stdout_of(&on_named), "probe\n");
+    assert_eq!(
+        structured(&on_named)
+            .get("terminal")
+            .and_then(Value::as_str),
+        Some("probe")
+    );
+
+    let on_default = mcp.exec(&host, "printf '%s\\n' \"${BRIDGE_PROBE:-unset}\"", None);
+    assert_not_error(&on_default);
+    assert_eq!(
+        structured(&on_default)
+            .get("terminal")
+            .and_then(Value::as_str),
+        Some("main"),
+        "省略 terminal 必须落到默认终端"
+    );
+    assert_eq!(
+        stdout_of(&on_default),
+        "unset\n",
+        "不同终端的环境变量不串台"
+    );
+}
+
+#[test]
+fn terminal_list_reports_state_pwd_and_default() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    assert_not_error(&mcp.exec(&host, "true", None));
+    let derived = created_id(&mcp.manage(&host, "create", Some("log_watcher"), None));
+    assert!(
+        derived.starts_with("term_"),
+        "自动 id 应形如 term_02：{derived}"
+    );
+    assert_not_error(&mcp.exec_on(&host, Some(&derived), "cd /tmp", None));
+
+    let listing = mcp.manage(&host, "list", None, None);
+    assert_ok(&listing);
+    let payload = structured(&listing);
+    assert_eq!(
+        payload.get("default_terminal").and_then(Value::as_str),
+        Some("main")
+    );
+    let terminals = payload
+        .get("terminals")
+        .and_then(Value::as_array)
+        .expect("list 应返回终端数组");
+
+    let main = terminals
+        .iter()
+        .find(|terminal| terminal.get("terminal").and_then(Value::as_str) == Some("main"))
+        .expect("默认终端应在清单里");
+    assert_eq!(main.get("is_default"), Some(&json!(true)));
+    assert_eq!(main.get("state").and_then(Value::as_str), Some("IDLE"));
+    assert_eq!(main.get("last_exit_code"), Some(&json!(0)));
+    assert!(
+        main.get("pwd").and_then(Value::as_str).is_some(),
+        "默认终端应带目录：{main}"
+    );
+
+    let watcher = terminals
+        .iter()
+        .find(|terminal| terminal.get("terminal").and_then(Value::as_str) == Some(&derived))
+        .expect("派生终端应在清单里");
+    assert_eq!(watcher.get("is_default"), Some(&json!(false)));
+    assert_eq!(
+        watcher.get("label").and_then(Value::as_str),
+        Some("log_watcher")
+    );
+    assert_eq!(watcher.get("pwd").and_then(Value::as_str), Some("/tmp"));
+    assert_eq!(watcher.get("state").and_then(Value::as_str), Some("IDLE"));
+}
+
+#[test]
+fn closing_default_is_rejected_and_closed_terminal_becomes_unknown() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    assert_not_error(&mcp.exec(&host, "true", None));
+    let derived = created_id(&mcp.manage(&host, "create", None, None));
+
+    let refused = mcp.manage(&host, "close", None, Some("main"));
+    assert!(is_error(&refused), "默认终端不可关闭：{refused}");
+    assert_eq!(
+        structured(&refused).get("code").and_then(Value::as_str),
+        Some("bad_input")
+    );
+
+    let closed = mcp.manage(&host, "close", None, Some(&derived));
+    assert_ok(&closed);
+    assert_eq!(structured(&closed).get("closed"), Some(&json!(true)));
+
+    let gone = mcp.exec_on(&host, Some(&derived), "pwd", None);
+    assert!(is_error(&gone), "关闭后再执行应是工具错误：{gone}");
+    let payload = structured(&gone);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("unknown_terminal")
+    );
+    let terminals = payload
+        .get("terminals")
+        .and_then(Value::as_array)
+        .expect("未知终端应附活动终端清单");
+    assert!(
+        terminals
+            .iter()
+            .any(|terminal| { terminal.get("terminal").and_then(Value::as_str) == Some("main") }),
+        "清单里应能看到默认终端：{terminals:?}"
+    );
+
+    let ghost = mcp.manage(&host, "close", None, Some("ghost"));
+    assert!(is_error(&ghost), "关闭未知终端应是工具错误：{ghost}");
+    assert_eq!(
+        structured(&ghost).get("code").and_then(Value::as_str),
+        Some("unknown_terminal")
+    );
+    assert!(
+        structured(&ghost)
+            .get("terminals")
+            .and_then(Value::as_array)
+            .is_some(),
+        "关闭未知终端也应附活动终端清单"
+    );
+}
+
+#[test]
+fn exported_environment_survives_across_calls() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    assert_not_error(&mcp.exec(&target.spec(), "export SSH_BRIDGE_TEST_MARK=kept-42", None));
+    let read = mcp.exec(
+        &target.spec(),
+        "printf '%s\\n' \"$SSH_BRIDGE_TEST_MARK\"",
+        None,
+    );
+    assert_not_error(&read);
+    assert_eq!(stdout_of(&read), "kept-42\n");
+}
+
+#[test]
+fn quotes_semicolons_and_pipes_do_not_break_the_boundary() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+
+    let result = mcp.exec(
+        &target.spec(),
+        "printf '%s\\n' \"it's; fine\"; printf 'piped\\n' | tr 'a-z' 'A-Z'; printf 'err-line\\n' >&2",
+        None,
+    );
+    assert_not_error(&result);
+    assert_eq!(stdout_of(&result), "it's; fine\nPIPED\n");
+    assert_eq!(
+        structured(&result).get("stderr").and_then(Value::as_str),
+        Some("err-line\n")
+    );
+    assert_eq!(structured(&result).get("last_exit_code"), Some(&json!(0)));
+    let rendered = serde_json::to_string(structured(&result)).expect("结果可序列化");
+    assert!(
+        !rendered.contains("MCPEND"),
+        "哨兵不能泄漏进输出：{rendered}"
     );
 }
 
@@ -394,6 +814,11 @@ fn timeout_returns_partial_output_and_does_not_claim_termination() {
     assert_eq!(payload.get("timeout_ms"), Some(&json!(3000)));
     assert_eq!(payload.get("timeout_ms_requested"), Some(&json!(3000)));
     assert_eq!(payload.get("timeout_capped"), Some(&json!(false)));
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("RUNNING"),
+        "超时只代表桥停止等待，终端仍在跑：{payload}"
+    );
     let stdout = payload
         .get("stdout")
         .and_then(Value::as_str)

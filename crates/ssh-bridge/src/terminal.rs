@@ -1,0 +1,1174 @@
+//! 终端池：同一台主机上多条互相隔离的常驻 shell。
+//!
+//! 每台主机只建一条 SSH 连接，其上为每个终端开一条独立 session 通道；通道里跑
+//! `bash --noprofile --norc -s`。不开 PTY 是刻意的：stdout 与 stderr 保持两条独立流，
+//! 也不会被回显和提示符污染，命令边界只由哨兵行判定。
+//!
+//! 命令从通道 stdin 流入，每条命令后追加一行唯一哨兵（nonce + `$?` + `$PWD`）。
+//! 每个终端一个常驻读任务负责跨块拼出哨兵、按行累积输出、更新状态；执行侧只用一把
+//! tokio Mutex 串行化同一终端的命令，不同终端各走各的通道，互不阻塞。
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+
+use russh::client::Msg;
+use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+
+use crate::config::Target;
+use crate::error::ToolError;
+use crate::ssh::{ConnectionKind, SshPool};
+
+/// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
+pub const DEFAULT_TERMINAL: &str = "main";
+/// 单条命令默认也是最大的等待时间。
+pub const MAX_TIMEOUT_MS: u64 = 5_000;
+/// 每个输出流保留的行数上限，溢出丢最旧的行（票 04 再做屏幕归约）。
+pub const MAX_BUFFER_LINES: usize = 10_000;
+/// 单次调用最多回给模型的输出字节数；超出只截断并回报真实总量。
+pub const MAX_STREAM_BYTES: usize = 256 * 1024;
+/// 打开远端 shell 并收到首个哨兵的等待上限。
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const SENTINEL_TAG: &[u8] = b"\x01MCPEND\x01";
+const SEP: u8 = 0x01;
+/// 远端 shell 的启动命令：无 rc、无 profile、从 stdin 读命令。
+const SHELL_COMMAND: &str = "bash --noprofile --norc -s";
+
+/// 终端状态。票 03 只有空闲与在跑；接管与重置状态由后续票扩展。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalState {
+    Idle,
+    Running,
+}
+
+impl TerminalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "IDLE",
+            Self::Running => "RUNNING",
+        }
+    }
+}
+
+/// 单个输出流的结果。
+#[derive(Debug)]
+pub struct StreamOutput {
+    pub text: String,
+    /// 远端真实产生的字节数（截断前）。
+    pub bytes: usize,
+    pub truncated: bool,
+}
+
+/// 一条命令的完整结果。退出码、超时、截断都是数据。
+#[derive(Debug)]
+pub struct ExecOutcome {
+    pub terminal: String,
+    pub stdout: StreamOutput,
+    pub stderr: StreamOutput,
+    /// 状态头里的 `last_exit_code`：本次命令的退出码，超时则是上一次已知值。
+    pub exit_code: Option<i32>,
+    pub pwd: Option<String>,
+    pub state: TerminalState,
+    pub timed_out: bool,
+    pub duration_ms: u128,
+    pub connection: ConnectionKind,
+    pub alive: bool,
+}
+
+/// 一个终端的可观察信息，也是 `terminal list` 的条目。
+#[derive(Debug, Clone)]
+pub struct TerminalInfo {
+    pub terminal: String,
+    pub label: Option<String>,
+    pub state: &'static str,
+    pub pwd: Option<String>,
+    pub last_exit_code: Option<i32>,
+    pub is_default: bool,
+    pub alive: bool,
+    /// 是否被人类接管。接管在后续票实现，当前恒为 false。
+    pub locked_by_human: bool,
+}
+
+impl TerminalInfo {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "terminal": self.terminal,
+            "label": self.label,
+            "state": self.state,
+            "pwd": self.pwd,
+            "last_exit_code": self.last_exit_code,
+            "is_default": self.is_default,
+            "alive": self.alive,
+            "locked_by_human": self.locked_by_human,
+        })
+    }
+}
+
+/// 一台主机的终端清单快照。
+#[derive(Debug)]
+pub struct HostListing {
+    pub host: String,
+    pub default_terminal: String,
+    pub terminals: Vec<TerminalInfo>,
+}
+
+/// 终端池：`(host, terminal_id)` 两级键。
+#[derive(Clone)]
+pub struct TerminalPool {
+    inner: Arc<PoolInner>,
+}
+
+struct PoolInner {
+    ssh: SshPool,
+    hosts: Mutex<HashMap<String, Arc<HostTerminals>>>,
+}
+
+struct HostTerminals {
+    target: Target,
+    state: Mutex<HostState>,
+}
+
+struct HostState {
+    terminals: BTreeMap<String, Arc<Terminal>>,
+    next_index: u32,
+}
+
+impl HostState {
+    fn infos(&self) -> Vec<TerminalInfo> {
+        self.terminals
+            .values()
+            .map(|terminal| terminal.info())
+            .collect()
+    }
+}
+
+impl TerminalPool {
+    pub fn new(ssh: SshPool) -> Self {
+        Self {
+            inner: Arc::new(PoolInner {
+                ssh,
+                hosts: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// 在当前主机上执行一条命令；省略终端（或显式点名 `main`）时落到默认终端，
+    /// 默认终端首次用到才惰性创建。
+    pub async fn exec(
+        &self,
+        target: &Target,
+        terminal: Option<&str>,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ExecOutcome, ToolError> {
+        let host = self.host(target).await;
+        let (terminal, created_via) = {
+            let mut state = host.state.lock().await;
+            let id = terminal.unwrap_or(DEFAULT_TERMINAL);
+            match state.terminals.get(id).cloned() {
+                Some(terminal) => (terminal, None),
+                None if id == DEFAULT_TERMINAL => {
+                    let terminal = Terminal::spawn(
+                        DEFAULT_TERMINAL.to_string(),
+                        None,
+                        host.target.clone(),
+                        &self.inner.ssh,
+                    )
+                    .await?;
+                    let kind = terminal.created_via;
+                    state
+                        .terminals
+                        .insert(DEFAULT_TERMINAL.to_string(), terminal.clone());
+                    (terminal, Some(kind))
+                }
+                None => {
+                    return Err(ToolError::UnknownTerminal {
+                        host: target.key(),
+                        terminal: id.to_string(),
+                        terminals: state.infos().iter().map(TerminalInfo::to_json).collect(),
+                    });
+                }
+            }
+        };
+
+        let mut outcome = terminal.execute(command, timeout).await?;
+        outcome.connection = created_via.unwrap_or(ConnectionKind::Reused);
+        Ok(outcome)
+    }
+
+    /// 派生一个新终端；`terminal` 可显式指定 id，否则按 `term_02`、`term_03`… 递增。
+    pub async fn create(
+        &self,
+        target: &Target,
+        label: Option<String>,
+        terminal: Option<String>,
+    ) -> Result<TerminalInfo, ToolError> {
+        let label = normalize_label(label)?;
+        let host = self.host(target).await;
+        let mut state = host.state.lock().await;
+        let id = match terminal {
+            Some(raw) => {
+                let id = validate_terminal_id(&raw)?;
+                if id == DEFAULT_TERMINAL {
+                    return Err(ToolError::BadInput(format!(
+                        "{DEFAULT_TERMINAL} 是每台主机的默认终端，不能另行创建"
+                    )));
+                }
+                if state.terminals.contains_key(&id) {
+                    return Err(ToolError::BadInput(format!("终端 {id} 已存在")));
+                }
+                id
+            }
+            None => loop {
+                let candidate = format!("term_{:02}", state.next_index);
+                state.next_index += 1;
+                if !state.terminals.contains_key(&candidate) {
+                    break candidate;
+                }
+            },
+        };
+
+        let terminal =
+            Terminal::spawn(id.clone(), label, host.target.clone(), &self.inner.ssh).await?;
+        let info = terminal.info();
+        state.terminals.insert(id, terminal);
+        Ok(info)
+    }
+
+    /// 列出该主机上的活动终端。
+    pub async fn list(&self, target: &Target) -> HostListing {
+        let host = self.host(target).await;
+        let state = host.state.lock().await;
+        HostListing {
+            host: target.key(),
+            default_terminal: DEFAULT_TERMINAL.to_string(),
+            terminals: state.infos(),
+        }
+    }
+
+    /// 关闭一个派生终端。默认终端不可关闭。
+    pub async fn close(&self, target: &Target, id: &str) -> Result<(), ToolError> {
+        let host = self.host(target).await;
+        let terminal = {
+            let mut state = host.state.lock().await;
+            if id == DEFAULT_TERMINAL {
+                return Err(ToolError::BadInput(format!(
+                    "默认终端 {id} 不可关闭；它是省略 terminal 参数时的落点"
+                )));
+            }
+            match state.terminals.remove(id) {
+                Some(terminal) => terminal,
+                None => {
+                    return Err(ToolError::UnknownTerminal {
+                        host: target.key(),
+                        terminal: id.to_string(),
+                        terminals: state.infos().iter().map(TerminalInfo::to_json).collect(),
+                    });
+                }
+            }
+        };
+        terminal.close().await;
+        Ok(())
+    }
+
+    async fn host(&self, target: &Target) -> Arc<HostTerminals> {
+        let key = target.key();
+        let mut hosts = self.inner.hosts.lock().await;
+        if let Some(host) = hosts.get(&key) {
+            return host.clone();
+        }
+        let host = Arc::new(HostTerminals {
+            target: target.clone(),
+            state: Mutex::new(HostState {
+                terminals: BTreeMap::new(),
+                next_index: 2,
+            }),
+        });
+        hosts.insert(key, host.clone());
+        host
+    }
+}
+
+fn validate_terminal_id(raw: &str) -> Result<String, ToolError> {
+    let id = raw.trim();
+    let valid = !id.is_empty()
+        && id.len() <= 32
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-');
+    if !valid {
+        return Err(ToolError::BadInput(format!(
+            "终端 id {raw:?} 不合法：只允许 1-32 个 ASCII 字母、数字、下划线或短横线"
+        )));
+    }
+    Ok(id.to_string())
+}
+
+fn normalize_label(label: Option<String>) -> Result<Option<String>, ToolError> {
+    match label {
+        None => Ok(None),
+        Some(label) => {
+            let trimmed = label.trim();
+            if trimmed.is_empty() {
+                return Err(ToolError::BadInput(
+                    "label 不能为空字符串；不需要标签时请省略".to_string(),
+                ));
+            }
+            if trimmed.chars().count() > 64 {
+                return Err(ToolError::BadInput("label 最长 64 个字符".to_string()));
+            }
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+/// 常驻 shell 的一个逻辑终端。
+struct Terminal {
+    id: String,
+    label: Option<String>,
+    target: Target,
+    shared: Arc<StdMutex<Shared>>,
+    /// 一把锁串行化同一终端的命令；不同终端各持一把，互不阻塞。
+    core: Mutex<Core>,
+    /// 这个终端的通道建立时，SSH 连接是新建还是复用。
+    created_via: ConnectionKind,
+}
+
+/// 只有单飞命令才需要的东西：写半通道与读任务的事件队列。
+struct Core {
+    writer: Option<ChannelWriteHalf<Msg>>,
+    events: UnboundedReceiver<ReaderEvent>,
+    reader: Option<JoinHandle<()>>,
+}
+
+/// 读任务共享给执行侧的状态。
+struct Shared {
+    stdout: OutputBuffer,
+    stderr: OutputBuffer,
+    state: TerminalState,
+    pwd: Option<String>,
+    last_exit_code: Option<i32>,
+    alive: bool,
+    death_reason: Option<String>,
+    /// 当前在飞命令的 nonce；只有匹配它的哨兵才算帧。
+    active_nonce: Option<String>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            stdout: OutputBuffer::new(),
+            stderr: OutputBuffer::new(),
+            state: TerminalState::Idle,
+            pwd: None,
+            last_exit_code: None,
+            alive: true,
+            death_reason: None,
+            active_nonce: None,
+        }
+    }
+}
+
+fn lock_shared(shared: &Arc<StdMutex<Shared>>) -> MutexGuard<'_, Shared> {
+    // 读任务只做短临界区的内存更新；中毒时继续用里面的数据，而不是把整个终端判死。
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// 读任务交给执行侧的事件。
+enum ReaderEvent {
+    /// 一条命令的哨兵到齐；携带该时刻两个输出流的行号上界。
+    Frame { nonce: String },
+    /// 远端通道结束（`exit`、shell 崩溃或连接断开）。
+    Closed,
+}
+
+enum WaitOutcome {
+    Frame,
+    Closed,
+    TimedOut,
+}
+
+impl Terminal {
+    async fn spawn(
+        id: String,
+        label: Option<String>,
+        target: Target,
+        ssh: &SshPool,
+    ) -> Result<Arc<Terminal>, ToolError> {
+        let (channel, connection) = ssh.open_channel(&target).await?;
+        let (read_half, write_half) = channel.split();
+        write_half
+            .exec(true, SHELL_COMMAND.to_string())
+            .await
+            .map_err(|error| ToolError::ConnectFailed {
+                target: target.key(),
+                message: format!("在远端启动 {SHELL_COMMAND} 失败：{error}"),
+            })?;
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let (sender, receiver) = unbounded_channel();
+        let reader = tokio::spawn(reader_loop(read_half, shared.clone(), sender));
+        let terminal = Arc::new(Terminal {
+            id,
+            label,
+            target,
+            shared,
+            core: Mutex::new(Core {
+                writer: Some(write_half),
+                events: receiver,
+                reader: Some(reader),
+            }),
+            created_via: connection,
+        });
+        if let Err(error) = terminal.start_shell().await {
+            terminal.shutdown().await;
+            return Err(error);
+        }
+        Ok(terminal)
+    }
+
+    fn info(&self) -> TerminalInfo {
+        let shared = lock_shared(&self.shared);
+        TerminalInfo {
+            terminal: self.id.clone(),
+            label: self.label.clone(),
+            state: shared.state.as_str(),
+            pwd: shared.pwd.clone(),
+            last_exit_code: shared.last_exit_code,
+            is_default: self.id == DEFAULT_TERMINAL,
+            alive: shared.alive,
+            locked_by_human: false,
+        }
+    }
+
+    /// 打开远端 shell 后，先发一条只有哨兵的初始化命令，拿到初始目录与退出码。
+    async fn start_shell(&self) -> Result<(), ToolError> {
+        let mut core = self.core.lock().await;
+        let nonce = new_nonce();
+        {
+            let mut shared = lock_shared(&self.shared);
+            shared.active_nonce = Some(nonce.clone());
+            shared.state = TerminalState::Running;
+        }
+        let Some(writer) = core.writer.as_ref() else {
+            return Err(ToolError::Internal(format!(
+                "终端 {} 的通道在启动时已关闭",
+                self.id
+            )));
+        };
+        writer
+            .data_bytes(init_payload(&nonce))
+            .await
+            .map_err(|error| ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!("启动终端 {} 的 shell 失败：{error}", self.id),
+            })?;
+
+        let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
+        match wait_for_frame(&mut core, &nonce, deadline).await? {
+            WaitOutcome::Frame => Ok(()),
+            WaitOutcome::TimedOut => Err(ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!(
+                    "终端 {} 的 shell 在 {}ms 内没有回应；远端可能没有 bash",
+                    self.id,
+                    STARTUP_TIMEOUT.as_millis()
+                ),
+            }),
+            WaitOutcome::Closed => Err(ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!(
+                    "终端 {} 的 shell 启动后立即退出（远端可能没有 bash）",
+                    self.id
+                ),
+            }),
+        }
+    }
+
+    /// 执行一条命令：同一终端串行，等待自己的哨兵帧或超时。
+    async fn execute(
+        &self,
+        command: &str,
+        timeout: std::time::Duration,
+    ) -> Result<ExecOutcome, ToolError> {
+        let started = std::time::Instant::now();
+        let mut core = self.core.lock().await;
+        let nonce = new_nonce();
+        let (start_out, start_err) = {
+            let mut shared = lock_shared(&self.shared);
+            if !shared.alive {
+                let reason = shared
+                    .death_reason
+                    .clone()
+                    .unwrap_or_else(|| "远端 shell 已退出".to_string());
+                return Err(ToolError::Internal(format!(
+                    "终端 {} 不可用：{reason}；请新建终端",
+                    self.id
+                )));
+            }
+            if shared.state == TerminalState::Running {
+                return Err(ToolError::BadInput(format!(
+                    "终端 {} 仍在上一条命令中运行；等它结束、关闭该终端，或用 timeout 包住长命令",
+                    self.id
+                )));
+            }
+            shared.state = TerminalState::Running;
+            shared.active_nonce = Some(nonce.clone());
+            (shared.stdout.next_seq(), shared.stderr.next_seq())
+        };
+
+        let payload = command_payload(command, &nonce);
+        let Some(writer) = core.writer.as_ref() else {
+            return Err(ToolError::Internal(format!(
+                "终端 {} 的通道已关闭",
+                self.id
+            )));
+        };
+        writer
+            .data_bytes(payload)
+            .await
+            .map_err(|error| ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!("向终端 {} 写入命令失败：{error}", self.id),
+            })?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let waited = wait_for_frame(&mut core, &nonce, deadline).await?;
+        let shared = lock_shared(&self.shared);
+        let (end_out, end_err) = (shared.stdout.next_seq(), shared.stderr.next_seq());
+        let mut outcome = self.outcome(&shared, start_out, start_err, end_out, end_err, started);
+        outcome.timed_out = matches!(waited, WaitOutcome::TimedOut);
+        Ok(outcome)
+    }
+
+    fn outcome(
+        &self,
+        shared: &Shared,
+        start_out: u64,
+        start_err: u64,
+        end_out: u64,
+        end_err: u64,
+        started: std::time::Instant,
+    ) -> ExecOutcome {
+        ExecOutcome {
+            terminal: self.id.clone(),
+            stdout: shared.stdout.collect(start_out, end_out),
+            stderr: shared.stderr.collect(start_err, end_err),
+            exit_code: shared.last_exit_code,
+            pwd: shared.pwd.clone(),
+            state: shared.state,
+            timed_out: false,
+            duration_ms: started.elapsed().as_millis(),
+            connection: ConnectionKind::Reused,
+            alive: shared.alive,
+        }
+    }
+
+    /// 让远端 shell 正常退出，并停掉读任务。
+    async fn close(&self) {
+        let mut core = self.core.lock().await;
+        if let Some(writer) = core.writer.as_ref() {
+            let _ = writer.data_bytes(b"exit\n".to_vec()).await;
+            let _ = writer.eof().await;
+            let _ = writer.close().await;
+        }
+        core.writer = None;
+        if let Some(reader) = core.reader.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+    }
+
+    /// 启动失败时的收尾：只关通道与读任务，不额外发 `exit`。
+    async fn shutdown(&self) {
+        let mut core = self.core.lock().await;
+        if let Some(writer) = core.writer.take() {
+            let _ = writer.eof().await;
+            let _ = writer.close().await;
+        }
+        if let Some(reader) = core.reader.take() {
+            reader.abort();
+            let _ = reader.await;
+        }
+    }
+}
+
+/// 等待当前 nonce 的哨兵帧。旧帧（超时后被放弃的命令）直接跳过。
+async fn wait_for_frame(
+    core: &mut Core,
+    nonce: &str,
+    deadline: tokio::time::Instant,
+) -> Result<WaitOutcome, ToolError> {
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(WaitOutcome::TimedOut);
+        }
+        match tokio::time::timeout(remaining, core.events.recv()).await {
+            Err(_) => return Ok(WaitOutcome::TimedOut),
+            Ok(None) => {
+                return Err(ToolError::Internal(
+                    "终端读取任务意外结束，命令结果不可判定".to_string(),
+                ));
+            }
+            Ok(Some(ReaderEvent::Frame {
+                nonce: frame_nonce, ..
+            })) => {
+                if frame_nonce == nonce {
+                    return Ok(WaitOutcome::Frame);
+                }
+            }
+            Ok(Some(ReaderEvent::Closed)) => return Ok(WaitOutcome::Closed),
+        }
+    }
+}
+
+/// 每个终端一个的读任务：跨块拼哨兵、按行累积输出、维护状态。
+async fn reader_loop(
+    mut read: ChannelReadHalf,
+    shared: Arc<StdMutex<Shared>>,
+    events: UnboundedSender<ReaderEvent>,
+) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buffered: Vec<ReaderEvent> = Vec::new();
+    let mut exit_status: Option<i32> = None;
+    let mut reason = "远端 shell 通道已关闭".to_string();
+
+    loop {
+        let Some(message) = read.wait().await else {
+            reason = "远端 shell 通道已结束".to_string();
+            break;
+        };
+        match message {
+            ChannelMsg::Data { data } => {
+                let mut shared = lock_shared(&shared);
+                feed_stdout(&mut shared, &mut pending, data.as_ref(), &mut buffered);
+                drop(shared);
+                for event in buffered.drain(..) {
+                    let _ = events.send(event);
+                }
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                lock_shared(&shared).stderr.push_bytes(data.as_ref());
+            }
+            ChannelMsg::ExitStatus {
+                exit_status: status,
+            } => exit_status = Some(status as i32),
+            ChannelMsg::Failure => {
+                reason = "远端拒绝 exec 请求（shell 可能不存在）".to_string();
+                break;
+            }
+            // EOF 只说明不会再有新数据；退出码与 Close 可能随后到达。
+            ChannelMsg::Eof => {}
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+
+    {
+        let mut shared = lock_shared(&shared);
+        if !pending.is_empty() {
+            shared.stdout.push_bytes(&pending);
+            pending.clear();
+        }
+        shared.alive = false;
+        shared.state = TerminalState::Idle;
+        if let Some(status) = exit_status {
+            shared.last_exit_code = Some(status);
+        }
+        shared.death_reason = Some(reason);
+    }
+    let _ = events.send(ReaderEvent::Closed);
+}
+
+/// 向 stdout 喂数据：把「恰好是哨兵前缀」的尾巴留在 pending 里等下一块。
+fn feed_stdout(
+    shared: &mut Shared,
+    pending: &mut Vec<u8>,
+    data: &[u8],
+    events: &mut Vec<ReaderEvent>,
+) {
+    pending.extend_from_slice(data);
+    loop {
+        let Some(index) = find_subslice(pending, SENTINEL_TAG) else {
+            // 只扣下「确实是哨兵前缀」的尾巴；其余字节立即交付，
+            // 否则超时结果会吞掉最后不足一个哨兵长度的输出。
+            let safe = pending.len().saturating_sub(incomplete_tag_suffix(pending));
+            if safe > 0 {
+                let chunk: Vec<u8> = pending.drain(..safe).collect();
+                shared.stdout.push_bytes(&chunk);
+            }
+            return;
+        };
+        if index > 0 {
+            let chunk: Vec<u8> = pending.drain(..index).collect();
+            shared.stdout.push_bytes(&chunk);
+        }
+        let Some(frame) = parse_frame(pending) else {
+            // 哨兵还没收全：从哨兵起点留着，等下一块。
+            return;
+        };
+        if shared.active_nonce.as_deref() != Some(frame.nonce.as_str()) {
+            // 只是输出里恰好出现了同样的字节序列：当普通数据，继续往后找。
+            shared.stdout.push_bytes(SENTINEL_TAG);
+            pending.drain(..SENTINEL_TAG.len());
+            continue;
+        }
+        pending.drain(..frame.end);
+        shared.active_nonce = None;
+        shared.stdout.flush_partial();
+        shared.stderr.flush_partial();
+        shared.pwd = Some(frame.pwd);
+        shared.last_exit_code = frame.exit_code;
+        shared.state = TerminalState::Idle;
+        events.push(ReaderEvent::Frame { nonce: frame.nonce });
+    }
+}
+
+struct Frame {
+    nonce: String,
+    exit_code: Option<i32>,
+    pwd: String,
+    /// 帧在 pending 里的结束位置（含结尾换行）。
+    end: usize,
+}
+
+/// 解析以哨兵标签开头的帧；字段没收全时返回 None。
+fn parse_frame(bytes: &[u8]) -> Option<Frame> {
+    if !bytes.starts_with(SENTINEL_TAG) {
+        return None;
+    }
+    let mut cursor = SENTINEL_TAG.len();
+    let nonce_end = bytes.get(cursor..)?.iter().position(|b| *b == SEP)? + cursor;
+    let nonce = std::str::from_utf8(&bytes[cursor..nonce_end])
+        .ok()?
+        .to_string();
+    cursor = nonce_end + 1;
+    let exit_end = bytes.get(cursor..)?.iter().position(|b| *b == SEP)? + cursor;
+    let exit_code = std::str::from_utf8(&bytes[cursor..exit_end])
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i32>().ok());
+    cursor = exit_end + 1;
+    let pwd_end = bytes.get(cursor..)?.iter().position(|b| *b == SEP)? + cursor;
+    let pwd = String::from_utf8_lossy(&bytes[cursor..pwd_end]).into_owned();
+    cursor = pwd_end + 1;
+    if bytes.get(cursor) != Some(&b'\n') {
+        return None;
+    }
+    Some(Frame {
+        nonce,
+        exit_code,
+        pwd,
+        end: cursor + 1,
+    })
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// 数据末尾恰好是哨兵前缀的最长长度；只有这一段需要留给下一块拼接。
+fn incomplete_tag_suffix(bytes: &[u8]) -> usize {
+    let max = SENTINEL_TAG.len().saturating_sub(1).min(bytes.len());
+    (1..=max)
+        .rev()
+        .find(|length| bytes.ends_with(&SENTINEL_TAG[..*length]))
+        .unwrap_or(0)
+}
+
+fn new_nonce() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// 命令 + 哨兵。命令用 `eval` 包住：写错引号或语法不完整时只让 eval 报错，
+/// 后面的哨兵仍然会打印，桥不会因此永远等不到边界。
+fn command_payload(command: &str, nonce: &str) -> String {
+    let guarded = guard_stdin(command);
+    format!(
+        "eval {quoted}\n{sentinel}",
+        quoted = shell_quote(&guarded),
+        sentinel = sentinel_line(nonce)
+    )
+}
+
+/// 只有哨兵的初始化命令：拿到初始 `$PWD` 与退出码。
+fn init_payload(nonce: &str) -> String {
+    sentinel_line(nonce)
+}
+
+/// 结束哨兵行：`\x01MCPEND\x01<nonce>\x01<exit>\x01<pwd>\x01\n`。
+/// 参数必须用双引号，单引号会让远端 shell 不展开 `$?` 与 `$PWD`。
+fn sentinel_line(nonce: &str) -> String {
+    format!("printf '\\001MCPEND\\001{nonce}\\001%s\\001%s\\001\\n' \"$?\" \"$PWD\"\n")
+}
+
+/// 单引号包裹并按 POSIX shell 规则转义内部的单引号。
+fn shell_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+/// 给可能读 stdin 的命令补 ` < /dev/null`，否则 `cat`、`read` 会把后续哨兵读走。
+/// 与 legacy 的启发式一致：有 heredoc、已有输入重定向、末尾是后台符或最后一段有管道时不追加。
+fn guard_stdin(command: &str) -> String {
+    let trimmed = command.trim_end();
+    if trimmed.is_empty() {
+        return command.to_string();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if has_heredoc(&chars) || has_input_redirect(&chars) {
+        return command.to_string();
+    }
+    if trimmed.ends_with('&') {
+        return command.to_string();
+    }
+    let segment_start = last_segment_start(&chars);
+    if segment_has_pipe(&chars[segment_start..]) {
+        return command.to_string();
+    }
+    format!("{trimmed} < /dev/null")
+}
+
+/// 在引号与转义之外扫描；`visit` 返回 true 时提前结束。
+fn scan_unquoted(chars: &[char], mut visit: impl FnMut(usize) -> bool) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\\' && !in_single {
+            index += 2;
+            continue;
+        }
+        if ch == '\'' && !in_double {
+            in_single = !in_single;
+            index += 1;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            index += 1;
+            continue;
+        }
+        if !in_single && !in_double && visit(index) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn last_segment_start(chars: &[char]) -> usize {
+    let mut start = 0;
+    scan_unquoted(chars, |index| match chars[index] {
+        ';' | '\n' => {
+            start = index + 1;
+            false
+        }
+        '&' if chars.get(index + 1) == Some(&'&') => {
+            start = index + 2;
+            false
+        }
+        '|' if chars.get(index + 1) == Some(&'|') => {
+            start = index + 2;
+            false
+        }
+        _ => false,
+    });
+    start
+}
+
+fn segment_has_pipe(segment: &[char]) -> bool {
+    scan_unquoted(segment, |index| {
+        segment[index] == '|'
+            && segment.get(index + 1) != Some(&'|')
+            && (index == 0 || segment.get(index - 1) != Some(&'|'))
+    })
+}
+
+fn has_input_redirect(chars: &[char]) -> bool {
+    scan_unquoted(chars, |index| {
+        if chars[index] != '<' {
+            return false;
+        }
+        let next_is_redirect_syntax = matches!(chars.get(index + 1), Some(&'<' | &'&' | &'('));
+        if next_is_redirect_syntax {
+            return false;
+        }
+        match index.checked_sub(1).and_then(|prev| chars.get(prev)) {
+            // 开头就是重定向：`< input`。
+            None => true,
+            // `2<file`、`x<file` 这类按既有行为不视为「已有输入重定向」。
+            Some(previous) => {
+                !previous.is_ascii_alphanumeric() && *previous != '_' && *previous != '<'
+            }
+        }
+    })
+}
+
+fn has_heredoc(chars: &[char]) -> bool {
+    scan_unquoted(chars, |index| {
+        if chars.get(index) != Some(&'<') || chars.get(index + 1) != Some(&'<') {
+            return false;
+        }
+        let mut cursor = index + 2;
+        if matches!(chars.get(cursor), Some('-' | '\'')) {
+            cursor += 1;
+        }
+        while matches!(chars.get(cursor), Some(ch) if ch.is_whitespace()) {
+            cursor += 1;
+        }
+        matches!(chars.get(cursor), Some(ch) if ch.is_ascii_alphanumeric() || *ch == '_')
+    })
+}
+
+/// 有界行缓冲：保留最近 `MAX_BUFFER_LINES` 行，同时给出单调递增的行号。
+struct OutputBuffer {
+    lines: VecDeque<Line>,
+    next_seq: u64,
+    partial: Vec<u8>,
+}
+
+struct Line {
+    seq: u64,
+    text: String,
+}
+
+impl OutputBuffer {
+    fn new() -> Self {
+        Self {
+            lines: VecDeque::new(),
+            next_seq: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    fn push_bytes(&mut self, data: &[u8]) {
+        let mut start = 0;
+        for index in 0..data.len() {
+            if data[index] != b'\n' {
+                continue;
+            }
+            self.partial.extend_from_slice(&data[start..=index]);
+            let line = std::mem::take(&mut self.partial);
+            self.commit(&line);
+            start = index + 1;
+        }
+        self.partial.extend_from_slice(&data[start..]);
+    }
+
+    /// 把没有换行结尾的尾巴也当成一行交付（命令帧到达时用）。
+    fn flush_partial(&mut self) {
+        if self.partial.is_empty() {
+            return;
+        }
+        let line = std::mem::take(&mut self.partial);
+        self.commit(&line);
+    }
+
+    fn commit(&mut self, bytes: &[u8]) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        self.lines.push_back(Line {
+            seq: self.next_seq,
+            text,
+        });
+        self.next_seq += 1;
+        while self.lines.len() > MAX_BUFFER_LINES {
+            self.lines.pop_front();
+        }
+    }
+
+    /// 取出 `[since, until)` 行区间，附上尚未成行的尾巴；超限只截断并回报真实字节数。
+    fn collect(&self, since: u64, until: u64) -> StreamOutput {
+        let mut text = String::new();
+        let mut bytes = 0usize;
+        let mut truncated = self
+            .lines
+            .front()
+            .map(|line| line.seq > since)
+            .unwrap_or(false);
+        for line in self
+            .lines
+            .iter()
+            .filter(|line| line.seq >= since && line.seq < until)
+        {
+            bytes = bytes.saturating_add(line.text.len());
+            append_limited(&mut text, &line.text, &mut truncated);
+        }
+        if !self.partial.is_empty() {
+            bytes = bytes.saturating_add(self.partial.len());
+            let tail = String::from_utf8_lossy(&self.partial);
+            append_limited(&mut text, &tail, &mut truncated);
+        }
+        StreamOutput {
+            text,
+            bytes,
+            truncated,
+        }
+    }
+}
+
+fn append_limited(text: &mut String, piece: &str, truncated: &mut bool) {
+    if text.len() >= MAX_STREAM_BYTES {
+        *truncated = true;
+        return;
+    }
+    let room = MAX_STREAM_BYTES - text.len();
+    if piece.len() <= room {
+        text.push_str(piece);
+        return;
+    }
+    let mut end = room;
+    while end > 0 && !piece.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.push_str(&piece[..end]);
+    *truncated = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sentinel_is_recognized_across_chunks_with_exit_and_pwd() {
+        let nonce = "abc123";
+        let mut shared = Shared::new();
+        shared.active_nonce = Some(nonce.to_string());
+        let frame = format!("\x01MCPEND\x01{nonce}\x017\x01/home/user\x01\n");
+        let bytes = format!("hello\n{frame}");
+        let split = bytes.len() - 4;
+        let mut pending = Vec::new();
+        let mut events = Vec::new();
+
+        feed_stdout(
+            &mut shared,
+            &mut pending,
+            &bytes.as_bytes()[..split],
+            &mut events,
+        );
+        assert!(events.is_empty());
+        feed_stdout(
+            &mut shared,
+            &mut pending,
+            &bytes.as_bytes()[split..],
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(shared.pwd.as_deref(), Some("/home/user"));
+        assert_eq!(shared.last_exit_code, Some(7));
+        assert_eq!(shared.state, TerminalState::Idle);
+        let output = shared.stdout.collect(0, shared.stdout.next_seq());
+        assert_eq!(output.text, "hello\n");
+        assert_eq!(output.bytes, 6);
+    }
+
+    #[test]
+    fn foreign_sentinel_like_output_is_kept_as_data() {
+        let mut shared = Shared::new();
+        shared.active_nonce = Some("expected".to_string());
+        let mut pending = Vec::new();
+        let mut events = Vec::new();
+        // 输出的下一行恰好长得像哨兵，但 nonce 不匹配：必须当普通数据。
+        feed_stdout(
+            &mut shared,
+            &mut pending,
+            b"x\x01MCPEND\x01other\x010\x01/tmp\x01\nafter\n",
+            &mut events,
+        );
+        assert!(events.is_empty());
+        assert_eq!(shared.pwd, None);
+        let output = shared.stdout.collect(0, shared.stdout.next_seq());
+        assert!(output.text.contains("other"));
+        assert!(output.text.contains("/tmp"));
+    }
+
+    #[test]
+    fn partial_marker_stays_out_of_delivered_output() {
+        let mut shared = Shared::new();
+        let mut pending = Vec::new();
+        let mut events = Vec::new();
+        feed_stdout(
+            &mut shared,
+            &mut pending,
+            b"before\n\x01MCPEND\x01ab",
+            &mut events,
+        );
+        let output = shared.stdout.collect(0, shared.stdout.next_seq());
+        assert_eq!(output.text, "before\n");
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("echo 'hi'"), "'echo '\\''hi'\\'''");
+    }
+
+    #[test]
+    fn payload_wraps_command_and_appends_sentinel() {
+        let payload = command_payload("cd /tmp && pwd", "n0nce");
+        assert!(payload.starts_with("eval 'cd /tmp && pwd < /dev/null'\n"));
+        assert!(payload.contains("\\001MCPEND\\001n0nce\\001"));
+        assert!(payload.ends_with("\n"));
+    }
+
+    #[test]
+    fn stdin_guard_skips_heredocs_pipes_and_redirections() {
+        assert_eq!(guard_stdin("cat"), "cat < /dev/null");
+        assert_eq!(guard_stdin("cat <<EOF\nhi\nEOF"), "cat <<EOF\nhi\nEOF");
+        assert_eq!(guard_stdin("wc -l < input"), "wc -l < input");
+        assert_eq!(guard_stdin("echo hi | cat"), "echo hi | cat");
+        assert_eq!(guard_stdin("sleep 1 &"), "sleep 1 &");
+        assert_eq!(
+            guard_stdin("printf 'a < b; | c'"),
+            "printf 'a < b; | c' < /dev/null"
+        );
+    }
+
+    #[test]
+    fn buffer_truncates_but_reports_real_total() {
+        let mut buffer = OutputBuffer::new();
+        buffer.push_bytes(b"abcdefgh\n");
+        let collected = buffer.collect(0, buffer.next_seq());
+        assert_eq!(collected.text, "abcdefgh\n");
+        assert_eq!(collected.bytes, 9);
+        assert!(!collected.truncated);
+
+        let mut limited = OutputBuffer::new();
+        limited.push_bytes(&vec![b'x'; MAX_STREAM_BYTES + 10]);
+        limited.push_bytes(b"\n");
+        let collected = limited.collect(0, limited.next_seq());
+        assert!(collected.truncated);
+        assert_eq!(collected.bytes, MAX_STREAM_BYTES + 11);
+    }
+
+    #[test]
+    fn terminal_id_validation_rejects_path_characters() {
+        assert!(validate_terminal_id("term_02").is_ok());
+        assert!(validate_terminal_id("build-1").is_ok());
+        assert!(validate_terminal_id("../etc").is_err());
+        assert!(validate_terminal_id("").is_err());
+        assert!(validate_terminal_id(&"a".repeat(33)).is_err());
+    }
+}

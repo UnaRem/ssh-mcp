@@ -7,3 +7,4 @@ pub mod config;
 pub mod error;
 pub mod known_hosts;
 pub mod ssh;
+pub mod terminal;

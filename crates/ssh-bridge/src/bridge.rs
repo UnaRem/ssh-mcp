@@ -1,4 +1,7 @@
-//! MCP 工具面：标准输入输出上的 JSON-RPC 服务，当前只注册 `terminal_exec`。
+//! MCP 工具面：标准输入输出上的 JSON-RPC 服务。
+//!
+//! 当前暴露两个工具：`terminal_exec`（执行）与 `terminal`（创建 / 列出 / 关闭终端）。
+//! 命令失败、超时与截断都以结果字段表达，只有请求本身不成立时才返回工具错误。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +17,8 @@ use serde_json::{Value, json};
 use crate::config::{SshConfig, default_config_path};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
-use crate::ssh::{MAX_TIMEOUT_MS, SshPool};
+use crate::ssh::SshPool;
+use crate::terminal::{MAX_TIMEOUT_MS, TerminalInfo, TerminalPool};
 
 /// `terminal_exec` 的参数。`deny_unknown_fields` 让未知字段在进入 handler 前就被拒绝。
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -23,16 +27,46 @@ use crate::ssh::{MAX_TIMEOUT_MS, SshPool};
 struct TerminalExecParams {
     /// ~/.ssh/config 里的 Host 别名，或 user@host:port 形式的直接目标。
     host: String,
-    /// 原样交给远端 `bash -lc` 的命令。
+    /// 目标终端 id；省略时落到该主机的默认终端 `main`。
+    terminal: Option<String>,
+    /// 原样交给远端 bash 的命令。
     command: String,
     /// 等待上限（毫秒）。默认 5000，传更大值会被截断并在结果里回报。
     #[schemars(range(min = 1))]
     timeout_ms: Option<u64>,
 }
 
+/// `terminal` 的操作类型；其它值在反序列化阶段就被拒绝。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum TerminalOp {
+    /// 派生一个新终端。
+    Create,
+    /// 列出该主机的活动终端。
+    List,
+    /// 关闭一个派生终端（默认终端不可关闭）。
+    Close,
+}
+
+/// `terminal` 的参数。`terminal` 在 create 时是可选的自定义 id，在 close 时必填。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend("additionalProperties" = false))]
+struct TerminalParams {
+    /// ~/.ssh/config 里的 Host 别名，或 user@host:port 形式的直接目标。
+    host: String,
+    /// 操作：create | list | close。
+    op: TerminalOp,
+    /// 业务标签，仅 create 接受。
+    label: Option<String>,
+    /// 终端 id：create 时可指定，close 时必填。
+    terminal: Option<String>,
+}
+
 #[derive(Clone)]
 struct SshBridge {
-    pool: SshPool,
+    terminals: TerminalPool,
     config: Arc<SshConfig>,
 }
 
@@ -40,13 +74,27 @@ struct SshBridge {
 impl SshBridge {
     #[tool(
         name = "terminal_exec",
-        description = "在 ~/.ssh/config 的主机上执行一条命令并返回可判定结果。host 可为别名或 user@host:port；command 原样交给远端 bash -lc；timeout_ms 默认与上限均为 5000，超出只截断并回报。stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止。Keywords: ssh, exec, terminal, host, timeout"
+        description = "在一台主机的常驻终端上执行一条命令。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main；command 原样交给远端 bash；timeout_ms 默认与上限均为 5000，超出只截断并回报。cwd、环境变量与退出码跨调用保留；stdout 与 stderr 分开，退出码、超时、截断都是数据而非工具错误。超时只表示桥停止等待，不表示命令已终止，此时 state 为 RUNNING。Keywords: ssh, exec, terminal, host, cwd, timeout"
     )]
     async fn terminal_exec(
         &self,
         Parameters(params): Parameters<TerminalExecParams>,
     ) -> Result<CallToolResult, CallToolResult> {
         match self.execute(params).await {
+            Ok(value) => Ok(structured_ok(value)),
+            Err(error) => Err(structured_error(&error)),
+        }
+    }
+
+    #[tool(
+        name = "terminal",
+        description = "管理一台主机上的终端池。op=create 派生新终端（可带 label 或自定义 terminal id）；op=list 列出活动终端的状态、目录、上次退出码与是否默认；op=close 关闭派生终端，默认终端 main 不可关闭。未知终端返回 unknown_terminal 并附当前活动终端清单。Keywords: ssh, terminal, pool, label, list, close"
+    )]
+    async fn terminal(
+        &self,
+        Parameters(params): Parameters<TerminalParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        match self.manage_terminal(params).await {
             Ok(value) => Ok(structured_ok(value)),
             Err(error) => Err(structured_error(&error)),
         }
@@ -67,7 +115,7 @@ impl SshBridge {
             }
         };
         Self {
-            pool: SshPool::new(host_key_policy, default_path()),
+            terminals: TerminalPool::new(SshPool::new(host_key_policy, default_path())),
             config: Arc::new(config),
         }
     }
@@ -86,18 +134,21 @@ impl SshBridge {
         let timeout_capped = requested > MAX_TIMEOUT_MS;
 
         let target = self.config.resolve(&params.host)?;
-        let (outcome, connection) = self
-            .pool
-            .exec(&target, &params.command, Duration::from_millis(effective))
+        let outcome = self
+            .terminals
+            .exec(
+                &target,
+                params.terminal.as_deref(),
+                &params.command,
+                Duration::from_millis(effective),
+            )
             .await?;
 
         let truncated = outcome.stdout.truncated || outcome.stderr.truncated;
         Ok(json!({
             "ok": true,
-            "terminal": "main",
-            "state": "IDLE",
-            // 一次性 exec 没有可续用的 shell；pwd 是远端承载 exec 的 shell 的当前目录，
-            // 不是命令内部 cd 之后的位置。
+            "terminal": outcome.terminal,
+            "state": outcome.state.as_str(),
             "pwd": outcome.pwd,
             "last_exit_code": outcome.exit_code,
             "stdout": outcome.stdout.text,
@@ -109,15 +160,79 @@ impl SshBridge {
             "timeout_ms": effective,
             "timeout_ms_requested": requested,
             "timeout_capped": timeout_capped,
-            "connection": connection.as_str(),
+            "connection": outcome.connection.as_str(),
+            "terminal_alive": outcome.alive,
             "duration_ms": outcome.duration_ms as u64,
         }))
     }
+
+    async fn manage_terminal(&self, params: TerminalParams) -> Result<Value, ToolError> {
+        let target = self.config.resolve(&params.host)?;
+        match params.op {
+            TerminalOp::Create => {
+                let info = self
+                    .terminals
+                    .create(&target, params.label, params.terminal)
+                    .await?;
+                Ok(terminal_created(&info, &target.key()))
+            }
+            TerminalOp::List => {
+                if params.label.is_some() || params.terminal.is_some() {
+                    return Err(ToolError::BadInput(
+                        "op=list 不接受 label 或 terminal；列出全部终端".to_string(),
+                    ));
+                }
+                let listing = self.terminals.list(&target).await;
+                Ok(json!({
+                    "ok": true,
+                    "host": listing.host,
+                    "op": "list",
+                    "default_terminal": listing.default_terminal,
+                    "terminals": listing
+                        .terminals
+                        .iter()
+                        .map(TerminalInfo::to_json)
+                        .collect::<Vec<_>>(),
+                }))
+            }
+            TerminalOp::Close => {
+                if params.label.is_some() {
+                    return Err(ToolError::BadInput("op=close 不接受 label".to_string()));
+                }
+                let id = params.terminal.ok_or_else(|| {
+                    ToolError::BadInput("op=close 需要 terminal 参数".to_string())
+                })?;
+                self.terminals.close(&target, &id).await?;
+                Ok(json!({
+                    "ok": true,
+                    "host": target.key(),
+                    "op": "close",
+                    "terminal": id,
+                    "closed": true,
+                }))
+            }
+        }
+    }
+}
+
+fn terminal_created(info: &TerminalInfo, host: &str) -> Value {
+    json!({
+        "ok": true,
+        "host": host,
+        "op": "create",
+        "terminal": info.terminal,
+        "label": info.label,
+        "state": info.state,
+        "pwd": info.pwd,
+        "last_exit_code": info.last_exit_code,
+        "is_default": info.is_default,
+        "alive": info.alive,
+    })
 }
 
 #[tool_handler(
     name = "ssh-bridge",
-    instructions = "对 ~/.ssh/config 中的主机执行命令；命令失败、超时与截断都以结果字段表达。"
+    instructions = "在 ~/.ssh/config 的主机上维护常驻终端并执行命令；命令失败、超时与截断都以结果字段表达。"
 )]
 impl ServerHandler for SshBridge {}
 
@@ -146,37 +261,91 @@ pub async fn serve_stdio(host_key_policy: HostKeyPolicy) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn tool_name_and_parameters_are_locked() {
-        let tools = SshBridge::tool_router().list_all();
-        assert_eq!(tools.len(), 1, "当前只暴露一个工具");
-        let tool = &tools[0];
-        assert_eq!(tool.name.as_ref(), "terminal_exec");
+    fn tool_by_name(name: &str) -> rmcp::model::Tool {
+        SshBridge::tool_router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("工具 {name} 未注册"))
+    }
 
-        let schema = &tool.input_schema;
-        let properties = schema
+    fn parameter_names(tool: &rmcp::model::Tool) -> Vec<&str> {
+        let mut names: Vec<&str> = tool
+            .input_schema
             .get("properties")
             .and_then(Value::as_object)
-            .expect("参数 schema 应有 properties");
-        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+            .expect("参数 schema 应有 properties")
+            .keys()
+            .map(String::as_str)
+            .collect();
         names.sort_unstable();
-        assert_eq!(names, ["command", "host", "timeout_ms"]);
+        names
+    }
 
-        let mut required: Vec<&str> = schema
+    fn required_names(tool: &rmcp::model::Tool) -> Vec<&str> {
+        let mut names: Vec<&str> = tool
+            .input_schema
             .get("required")
             .and_then(Value::as_array)
             .expect("参数 schema 应有 required")
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        required.sort_unstable();
-        assert_eq!(required, ["command", "host"]);
+        names.sort_unstable();
+        names
+    }
 
+    #[test]
+    fn tool_names_and_parameters_are_locked() {
+        let tools = SshBridge::tool_router().list_all();
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["terminal", "terminal_exec"]);
+
+        let exec = tool_by_name("terminal_exec");
         assert_eq!(
-            schema.get("additionalProperties"),
+            parameter_names(&exec),
+            ["command", "host", "terminal", "timeout_ms"]
+        );
+        assert_eq!(required_names(&exec), ["command", "host"]);
+        assert_eq!(
+            exec.input_schema.get("additionalProperties"),
             Some(&Value::Bool(false)),
             "未知参数必须在 schema 层被拒绝"
         );
+
+        let terminal = tool_by_name("terminal");
+        assert_eq!(
+            parameter_names(&terminal),
+            ["host", "label", "op", "terminal"]
+        );
+        assert_eq!(required_names(&terminal), ["host", "op"]);
+        assert_eq!(
+            terminal.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "未知参数必须在 schema 层被拒绝"
+        );
+    }
+
+    #[test]
+    fn terminal_op_enum_is_locked() {
+        let tool = tool_by_name("terminal");
+        let op = tool
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get("op"))
+            .expect("terminal 应有 op");
+        // schemars 把无数据的枚举渲染成 oneOf + const：未知值在 schema 层就无解。
+        let allowed = op
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .expect("op 应是 oneOf 枚举");
+        let mut values: Vec<&str> = allowed
+            .iter()
+            .filter_map(|variant| variant.get("const").and_then(Value::as_str))
+            .collect();
+        values.sort_unstable();
+        assert_eq!(values, ["close", "create", "list"]);
     }
 
     #[test]
@@ -192,5 +361,22 @@ mod tests {
             error.to_string().contains("unknown field"),
             "错误应明确指出未知字段：{error}"
         );
+
+        let error = serde_json::from_value::<TerminalParams>(json!({
+            "host": "example",
+            "op": "create",
+            "unexpected": true,
+        }))
+        .expect_err("未知参数必须反序列化失败");
+        assert!(
+            error.to_string().contains("unknown field"),
+            "错误应明确指出未知字段：{error}"
+        );
+
+        serde_json::from_value::<TerminalParams>(json!({
+            "host": "example",
+            "op": "restart",
+        }))
+        .expect_err("未知 op 必须反序列化失败");
     }
 }
