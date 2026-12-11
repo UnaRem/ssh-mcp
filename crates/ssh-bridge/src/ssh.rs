@@ -142,7 +142,8 @@ impl ConnectionGuard {
         self.epoch
     }
 
-    async fn open_session(&self) -> Result<Channel<Msg>, russh::Error> {
+    /// 在同一条连接上开一条新通道；终端用它跑命令的 stdin 泵、信号与 FIFO 探测。
+    pub(crate) async fn open_session(&self) -> Result<Channel<Msg>, russh::Error> {
         self.handle.channel_open_session().await
     }
 }
@@ -202,7 +203,7 @@ impl SshPool {
         }
     }
 
-    /// 按 host 查询提权配置（票 16 使用）。本票只暴露读取，不做口令注入。
+    /// 按 host 查询提权配置；终端建立时读取，真正的口令注入在 `terminal` 模块里完成。
     pub fn sudo_credentials(&self, target: &Target) -> Result<SudoCredentials, ToolError> {
         let credentials = self
             .credentials

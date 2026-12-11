@@ -7,6 +7,14 @@
 //! 命令从通道 stdin 流入，每条命令后追加一行唯一哨兵（nonce + `$?` + `$PWD`）。
 //! 每个终端一个常驻读任务负责跨块拼出哨兵、按行累积输出、更新状态；执行侧只用一把
 //! tokio Mutex 串行化同一终端的命令，不同终端各走各的通道，互不阻塞。
+//!
+//! 命令的 stdin 不走命令流：shell 启动时在远端建一个只有本终端知道的 FIFO（权限 600），
+//! 每条命令以 `eval '...' < fifo` 执行，stdin 接到该 FIFO 上。daemon 在派发命令前用
+//! 另一条 exec 通道跑 `cat > fifo` 作为写端，`terminal_input` 把字节写进这条通道，
+//! 于是输入能到达命令，而命令流（shell 的 stdin）永远不含用户输入。命令结束时关掉写端，
+//! `ctrl-d` 也复用同一机制（关闭写端 → 远端读到 EOF）。`ctrl-c` 不经过数据通道，
+//! 而是另开一条短通道，向远端 shell 所在进程组发 SIGINT；shell 在启动时装了 INT 陷阱，
+//! 因此它自己不会被信号杀死，能继续打印哨兵。stdout 与 stderr 仍是两条独立流。
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +22,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use regex::Regex;
+use russh::Channel;
 use russh::client::Msg;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use serde_json::{Value, json};
@@ -22,8 +31,10 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use crate::config::Target;
+use crate::credentials::Secret;
 use crate::error::ToolError;
 use crate::screen::ScreenBuffer;
 use crate::scrollback::{ScrollbackSettings, SpillWriter};
@@ -57,6 +68,28 @@ const SENTINEL_TAG: &[u8] = b"\x01MCPEND\x01";
 const SEP: u8 = 0x01;
 /// 远端 shell 的启动命令：无 rc、无 profile、从 stdin 读命令。
 const SHELL_COMMAND: &str = "bash --noprofile --norc -s";
+/// 远端 FIFO 与 pid 文件的目录前缀；实际名字带每终端一个 nonce。
+const INPUT_TMP_PREFIX: &str = "/tmp/.ssh-bridge";
+/// 一次 `terminal_input` 最多接受的字节数；输入不做截断，超限直接拒绝。
+pub const MAX_INPUT_BYTES: usize = 64 * 1024;
+/// 一次 `terminal_input` 最多接受的控制键个数。
+pub const MAX_INPUT_KEYS: usize = 8;
+/// 识别 sudo 口令提示的窗口：只保留输出末尾这么多字节参与匹配。
+const PROMPT_TAIL_BYTES: usize = 256;
+/// sudo 提示。`(?m)` 让 `^password:` 能匹配到尾串中间的行首。
+const SUDO_PROMPT_PATTERN: &str = r"(?im)(\[sudo\] password for|^\s*password\s*:)";
+/// 向远端发信号后等待 `kill` 通道回报退出码的上限。
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// SIGINT 发出后等终端回到 IDLE 的上限；命令若忽略信号就如实回报 RUNNING。
+const INTERRUPT_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+/// `terminal_input` 写入的上限：远端不读 stdin 时不能把整个调用挂住。
+const INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// sudo 注入自己的上限：读任务还要继续消费输出，不能被一次写入拖死。
+const INJECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// 探测远端 FIFO 是否可用的等待上限。
+const FIFO_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// FIFO 探测成功时远端 `printf` 的标记。
+const FIFO_PROBE_MARKER: &str = "SSHFIFO_OK";
 
 /// 终端状态。票 03 只有空闲与在跑；接管与重置状态由后续票扩展。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +104,69 @@ impl TerminalState {
             Self::Idle => "IDLE",
             Self::Running => "RUNNING",
         }
+    }
+}
+
+/// `terminal_input` 支持的控制键。其它键在 schema 层就被拒绝。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlKey {
+    /// 向当前命令所在进程组发 SIGINT，命令中断后终端回到 IDLE。
+    CtrlC,
+    /// 关闭当前命令的 stdin 写端，远端读到 EOF。
+    CtrlD,
+}
+
+impl ControlKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CtrlC => "ctrl-c",
+            Self::CtrlD => "ctrl-d",
+        }
+    }
+}
+
+/// 一次输入请求：要么是原样写入 stdin 的字节，要么是按顺序执行的控制键。
+pub enum InputRequest {
+    Data(String),
+    Keys(Vec<ControlKey>),
+}
+
+/// 一次输入的结果。`bytes` 与 `keys` 只有一个非空。
+#[derive(Debug)]
+pub struct InputOutcome {
+    pub terminal: String,
+    pub state: &'static str,
+    /// 写入 stdin 的字节数；`keys` 请求为 0。
+    pub bytes: usize,
+    /// 实际执行的控制键，按执行顺序。
+    pub keys: Vec<&'static str>,
+    /// 是否向远端 shell 的进程组发过 SIGINT。
+    pub interrupted: bool,
+    /// 是否关闭了输入通道（`ctrl-d`）。
+    pub eof: bool,
+}
+
+/// 一个远端终端的输入相关临时路径；两个文件共用同一个随机前缀。
+#[derive(Debug, Clone)]
+struct FifoPaths {
+    base: String,
+}
+
+impl FifoPaths {
+    fn new(nonce: &str) -> Self {
+        Self {
+            base: format!("{INPUT_TMP_PREFIX}-{nonce}"),
+        }
+    }
+
+    /// 命令 stdin 接到的 FIFO。
+    fn fifo(&self) -> String {
+        format!("{}.in", self.base)
+    }
+
+    /// 远端 shell 的 pid 文件，`ctrl-c` 用它定位进程组。
+    fn pid(&self) -> String {
+        format!("{}.pid", self.base)
     }
 }
 
@@ -307,6 +403,68 @@ impl TerminalPool {
         self.ensure_healthy(&host).await?;
         let (terminal, _) = self.acquire(&host, terminal).await?;
         terminal.wait(request).await
+    }
+
+    /// 向运行中的命令发输入或控制键。终端不存在、命令已结束或远端没有输入 FIFO 时
+    /// 明确报错：输入绝不排队、也绝不落到下一条命令。
+    pub async fn input(
+        &self,
+        target: &Target,
+        terminal: Option<&str>,
+        request: InputRequest,
+    ) -> Result<InputOutcome, ToolError> {
+        let host = self.host(target).await;
+        let id = terminal.unwrap_or(DEFAULT_TERMINAL).to_string();
+        let terminal = {
+            let state = host.state.lock().await;
+            match state.terminals.get(&id) {
+                Some(terminal) => terminal.clone(),
+                None => {
+                    return Err(ToolError::BadInput(format!(
+                        "终端 {id} 尚未创建；terminal_input 只向运行中的命令发送输入，不会为新终端排队"
+                    )));
+                }
+            }
+        };
+        match request {
+            InputRequest::Data(data) => {
+                let bytes = terminal.write_input(&data).await?;
+                Ok(InputOutcome {
+                    terminal: id,
+                    state: terminal.state(),
+                    bytes,
+                    keys: Vec::new(),
+                    interrupted: false,
+                    eof: false,
+                })
+            }
+            InputRequest::Keys(keys) => {
+                let mut applied = Vec::with_capacity(keys.len());
+                let mut interrupted = false;
+                let mut eof = false;
+                for key in keys {
+                    match key {
+                        ControlKey::CtrlC => {
+                            terminal.interrupt().await?;
+                            interrupted = true;
+                        }
+                        ControlKey::CtrlD => {
+                            terminal.send_eof().await?;
+                            eof = true;
+                        }
+                    }
+                    applied.push(key.as_str());
+                }
+                Ok(InputOutcome {
+                    terminal: id,
+                    state: terminal.state(),
+                    bytes: 0,
+                    keys: applied,
+                    interrupted,
+                    eof,
+                })
+            }
+        }
     }
 
     /// 连接层已断开时先恢复该主机：作废旧一代终端并在预算内重连；
@@ -584,6 +742,14 @@ struct Terminal {
     observer: Option<Observer>,
     /// 本终端在注册表里的那一份 feed；Drop 时按身份注销，避免误删同名后继。
     feed: StdMutex<Option<Arc<dyn TerminalFeed>>>,
+    /// 远端 FIFO 与 pid 文件路径；命令 stdin 与 `ctrl-c` 都靠它。
+    fifo: FifoPaths,
+    /// 远端 FIFO 是否可用（`mkfifo` 成功）；不可用时命令退回 `< /dev/null`。
+    /// shell 启动后探测一次再置位，因此用原子量而不是普通字段。
+    fifo_ready: AtomicBool,
+    /// 当前命令的 stdin 写端；命令开始时打开，帧到达或 `ctrl-d` 时关闭。
+    /// 用 `Arc` 是为了把写操作放到锁外，避免慢写把读任务或并发的输入调用堵住。
+    input: Arc<Mutex<Option<Arc<InputSink>>>>,
 }
 
 impl Drop for Terminal {
@@ -624,6 +790,68 @@ struct Core {
     reader: Option<JoinHandle<()>>,
 }
 
+/// 一条命令的 stdin 写端：一条独立 exec 通道上跑的 `cat > fifo`。
+/// 写进去的字节从远端 FIFO 到达命令；`finish` 关掉写端，命令读到 EOF。
+struct InputSink {
+    channel: Channel<Msg>,
+}
+
+impl InputSink {
+    async fn write(&self, data: &[u8]) -> Result<(), String> {
+        self.channel
+            .data_bytes(data.to_vec())
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 顺序关掉写端与通道；远端 `cat` 收到 EOF 后退出，FIFO 的写端随之全部关闭。
+    async fn finish(&self) {
+        let _ = self.channel.eof().await;
+        let _ = self.channel.close().await;
+    }
+}
+
+/// 在输出末尾保留一小段字节，用来识别跨块的 sudo 提示。只有配置了口令才启用。
+struct PromptScanner {
+    regex: Option<Regex>,
+    tail: Vec<u8>,
+}
+
+impl PromptScanner {
+    fn new(enabled: bool) -> Self {
+        let regex =
+            enabled.then(|| Regex::new(SUDO_PROMPT_PATTERN).expect("内置 sudo 提示正则必须可编译"));
+        Self {
+            regex,
+            tail: Vec::new(),
+        }
+    }
+
+    /// 追加一块远端输出；只保留末尾 `PROMPT_TAIL_BYTES` 字节。
+    fn push(&mut self, bytes: &[u8]) {
+        if self.regex.is_none() {
+            return;
+        }
+        self.tail.extend_from_slice(bytes);
+        let excess = self.tail.len().saturating_sub(PROMPT_TAIL_BYTES);
+        if excess > 0 {
+            self.tail.drain(..excess);
+        }
+    }
+
+    fn matches(&self) -> bool {
+        match &self.regex {
+            Some(regex) => regex.is_match(&String::from_utf8_lossy(&self.tail)),
+            None => false,
+        }
+    }
+
+    /// 命令边界到了：上一行输出不再属于新命令，避免旧提示触发新命令的注入。
+    fn clear(&mut self) {
+        self.tail.clear();
+    }
+}
+
 /// 读任务共享给执行侧的状态。
 struct Shared {
     stdout: OutputBuffer,
@@ -637,6 +865,9 @@ struct Shared {
     death_reason: Option<String>,
     /// 当前在飞命令的 nonce；只有匹配它的哨兵才算帧。
     active_nonce: Option<String>,
+    /// 当前在飞命令的原文；sudo 注入只对它含 `sudo` 的命令生效，
+    /// 避免命令自己的输出碰巧打印提示时被写入口令。
+    current_command: Option<String>,
     /// 最近一次收到远端输出的时刻；`kind=idle` 用它判定静默窗口。
     last_activity: Option<std::time::Instant>,
     /// 新增屏幕行或状态变化时唤醒等待者；单等待者，`notify_one` 足够。
@@ -671,6 +902,7 @@ impl Shared {
             alive: true,
             death_reason: None,
             active_nonce: None,
+            current_command: None,
             last_activity: None,
             notify: Arc::new(Notify::new()),
             revision,
@@ -763,8 +995,24 @@ impl Terminal {
             &id,
             scrollback,
         )));
+        // 提权口令只在开关打开时进入内存；读不到凭据文件按「不注入」处理，
+        // 不让凭据问题妨碍普通命令。
+        let sudo_password = ssh
+            .sudo_credentials(&target)
+            .ok()
+            .filter(|credentials| credentials.allow_sudo_injection)
+            .and_then(|credentials| credentials.sudo_password)
+            .map(Arc::new);
+        let fifo = FifoPaths::new(&new_nonce());
+        let input: Arc<Mutex<Option<Arc<InputSink>>>> = Arc::new(Mutex::new(None));
         let (sender, receiver) = unbounded_channel();
-        let reader = tokio::spawn(reader_loop(read_half, shared.clone(), sender));
+        let reader = tokio::spawn(reader_loop(
+            read_half,
+            shared.clone(),
+            sender,
+            input.clone(),
+            sudo_password.clone(),
+        ));
         let terminal = Arc::new(Terminal {
             id,
             label,
@@ -780,10 +1028,18 @@ impl Terminal {
             created_via: connection,
             observer: Some(observer.clone()),
             feed: StdMutex::new(None),
+            fifo,
+            fifo_ready: AtomicBool::new(false),
+            input,
         });
         if let Err(error) = terminal.start_shell().await {
             terminal.shutdown().await;
             return Err(error);
+        }
+        // 远端可能没有 mkfifo：探测一次，失败时命令退回 `< /dev/null`，
+        // `terminal_input` 也会明确拒绝，而不是假装写成功。
+        if terminal.probe_fifo().await {
+            terminal.fifo_ready.store(true, Ordering::Release);
         }
         // shell 启动成功后才登记：启动失败的终端不会在观察页留下幽灵 Tab。
         let feed: Arc<dyn TerminalFeed> = Arc::new(ObserverFeed {
@@ -838,6 +1094,226 @@ impl Terminal {
         }
     }
 
+    /// 探测远端 FIFO 是否真的建好了：`mkfifo` 不可用时命令退回 `< /dev/null`。
+    async fn probe_fifo(&self) -> bool {
+        let Ok(mut channel) = self.connection.open_session().await else {
+            return false;
+        };
+        let command = format!(
+            "test -p {} && printf {}",
+            shell_quote(&self.fifo.fifo()),
+            FIFO_PROBE_MARKER
+        );
+        if channel.exec(true, command).await.is_err() {
+            return false;
+        }
+        let deadline = tokio::time::Instant::now() + FIFO_PROBE_TIMEOUT;
+        let mut output = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            match tokio::time::timeout(remaining, channel.wait()).await {
+                Ok(Some(ChannelMsg::Data { data })) => output.extend_from_slice(data.as_ref()),
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(_) => return false,
+            }
+        }
+        output.starts_with(FIFO_PROBE_MARKER.as_bytes())
+    }
+
+    /// 打开当前命令的 stdin 写端：一条独立 exec 通道上跑 `cat > fifo`。
+    async fn open_input_pump(&self) -> Result<InputSink, ToolError> {
+        let channel =
+            self.connection
+                .open_session()
+                .await
+                .map_err(|error| ToolError::ConnectFailed {
+                    target: self.target.key(),
+                    message: format!("打开终端 {} 的输入通道失败：{error}", self.id),
+                })?;
+        let command = format!("exec cat > {}", shell_quote(&self.fifo.fifo()));
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|error| ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!("在远端启动终端 {} 的输入转发失败：{error}", self.id),
+            })?;
+        Ok(InputSink { channel })
+    }
+
+    /// 关掉当前命令的 stdin 写端；没打开过时什么也不做。
+    async fn close_input(&self) {
+        let sink = self.input.lock().await.take();
+        if let Some(sink) = sink {
+            sink.finish().await;
+        }
+    }
+
+    /// 取出当前命令的写端；调用方在锁外完成可能阻塞的写入。
+    async fn current_input(&self) -> Option<Arc<InputSink>> {
+        self.input.lock().await.clone()
+    }
+
+    /// 命令没发出去时的回滚：状态退回 IDLE，并释放输入通道，便于重连后重放。
+    async fn reset_after_unsent(&self) {
+        {
+            let mut shared = lock_shared(&self.shared);
+            shared.state = TerminalState::Idle;
+            shared.active_nonce = None;
+            shared.current_command = None;
+            shared.bump();
+        }
+        self.close_input().await;
+    }
+
+    /// 只允许对 RUNNING 的命令发输入：没有排队机制，输入绝不会留给下一条命令。
+    fn require_running(&self, action: &str) -> Result<(), ToolError> {
+        let (alive, state) = {
+            let shared = lock_shared(&self.shared);
+            (shared.alive, shared.state)
+        };
+        if !alive {
+            return Err(ToolError::Internal(format!(
+                "终端 {} 不可用：远端 shell 已退出",
+                self.id
+            )));
+        }
+        if state != TerminalState::Running {
+            return Err(ToolError::BadInput(format!(
+                "终端 {} 当前没有运行中的命令（state={}）；{action}不排队，输入不会留给下一条命令",
+                self.id,
+                state.as_str()
+            )));
+        }
+        Ok(())
+    }
+
+    /// 把字节原样写进当前命令的 stdin（不追加换行）。
+    async fn write_input(&self, data: &str) -> Result<usize, ToolError> {
+        self.require_running("发送输入")?;
+        let Some(sink) = self.current_input().await else {
+            return Err(ToolError::BadInput(format!(
+                "终端 {} 当前命令没有可写的输入通道（可能已 ctrl-d，或远端不支持 mkfifo）",
+                self.id
+            )));
+        };
+        // 远端命令不读 stdin 时 FIFO 会写满：超时是数据，绝不能把调用挂死。
+        match tokio::time::timeout(INPUT_WRITE_TIMEOUT, sink.write(data.as_bytes())).await {
+            Ok(Ok(())) => Ok(data.len()),
+            Ok(Err(error)) => Err(ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!("向终端 {} 的命令写入输入失败：{error}", self.id),
+            }),
+            Err(_) => Err(ToolError::BadInput(format!(
+                "终端 {} 的命令在 {}ms 内没有取走输入；输入未排队，也不会留给下一条命令",
+                self.id,
+                INPUT_WRITE_TIMEOUT.as_millis()
+            ))),
+        }
+    }
+
+    /// 关闭当前命令的 stdin 写端，让远端读到 EOF（`ctrl-d`）。
+    async fn send_eof(&self) -> Result<(), ToolError> {
+        self.require_running("关闭输入")?;
+        let sink = self.input.lock().await.take();
+        let Some(sink) = sink else {
+            return Err(ToolError::BadInput(format!(
+                "终端 {} 当前命令已经没有可关闭的输入通道",
+                self.id
+            )));
+        };
+        sink.finish().await;
+        Ok(())
+    }
+
+    /// 向远端 shell 所在进程组发 SIGINT。shell 启动时装了 INT 陷阱，
+    /// 自身不会被信号带走，能继续读命令并打印哨兵。
+    async fn interrupt(&self) -> Result<(), ToolError> {
+        self.require_running("中断命令")?;
+        if self.connection.is_closed() {
+            return Err(self.lost_error("连接已被对端关闭".to_string()));
+        }
+        let mut channel =
+            self.connection
+                .open_session()
+                .await
+                .map_err(|error| ToolError::ConnectFailed {
+                    target: self.target.key(),
+                    message: format!("打开终端 {} 的中断通道失败：{error}", self.id),
+                })?;
+        // pgid 从远端查：shell 未必是进程组组长，不能假设 pid == pgid。
+        let command = format!(
+            "p=$(cat {pid} 2>/dev/null); [ -n \"$p\" ] || exit 3; \
+g=$(ps -o pgid= -p \"$p\" 2>/dev/null | tr -d ' '); [ -n \"$g\" ] || g=$p; \
+kill -INT -- -\"$g\"",
+            pid = shell_quote(&self.fifo.pid())
+        );
+        channel
+            .exec(true, command)
+            .await
+            .map_err(|error| ToolError::ConnectFailed {
+                target: self.target.key(),
+                message: format!("向终端 {} 发送 SIGINT 失败：{error}", self.id),
+            })?;
+        let deadline = tokio::time::Instant::now() + INTERRUPT_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, channel.wait()).await {
+                Ok(Some(ChannelMsg::ExitStatus { exit_status })) if exit_status != 0 => {
+                    return Err(ToolError::Internal(format!(
+                        "向终端 {} 的进程组发送 SIGINT 失败（kill 退出码 {exit_status}）；远端 shell 可能已退出",
+                        self.id
+                    )));
+                }
+                Ok(Some(ChannelMsg::Close)) | Ok(None) => break,
+                Ok(Some(_)) => {}
+                Err(_) => {
+                    return Err(ToolError::Internal(format!(
+                        "等待终端 {} 的信号通道回报超时；SIGINT 可能已经发出",
+                        self.id
+                    )));
+                }
+            }
+        }
+        // 等哨兵把状态带回 IDLE，保证调用方拿到结果后就能发下一条命令。
+        // 命令若自己忽略 SIGINT，这里只等到上限，结果里的 state 会如实是 RUNNING。
+        self.wait_until_idle(INTERRUPT_SETTLE_TIMEOUT).await;
+        Ok(())
+    }
+
+    /// 等终端回到 IDLE（或远端 shell 已退出）；超时返回 false，不报错。
+    async fn wait_until_idle(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let (settled, notify) = {
+                let shared = lock_shared(&self.shared);
+                (
+                    !shared.alive || shared.state == TerminalState::Idle,
+                    shared.notify.clone(),
+                )
+            };
+            if settled {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ =
+                tokio::time::timeout(deadline.saturating_duration_since(now), notify.notified())
+                    .await;
+        }
+    }
+
+    /// 当前状态（IDLE / RUNNING）。
+    fn state(&self) -> &'static str {
+        lock_shared(&self.shared).state.as_str()
+    }
+
     fn info(&self) -> TerminalInfo {
         let shared = lock_shared(&self.shared);
         TerminalInfo {
@@ -869,7 +1345,7 @@ impl Terminal {
             )));
         };
         writer
-            .data_bytes(init_payload(&nonce))
+            .data_bytes(init_payload(&nonce, &self.fifo))
             .await
             .map_err(|error| ToolError::ConnectFailed {
                 target: self.target.key(),
@@ -937,16 +1413,30 @@ impl Terminal {
                 self.id
             ))));
         }
+        // 命令的 stdin 要在派发前接好：shell 执行 `< fifo` 时会在 open 上等写端。
+        let sink = if self.fifo_ready.load(Ordering::Acquire) {
+            match self.open_input_pump().await {
+                Ok(sink) => Some(sink),
+                Err(error) => return Err(ExecError::NotSent(error)),
+            }
+        } else {
+            None
+        };
+        let fifo_path = self.fifo.fifo();
+        let fifo = sink.is_some().then_some(fifo_path.as_str());
+        let payload = command_payload(command, &nonce, fifo);
         let (start_out, start_err) = {
             let mut shared = lock_shared(&self.shared);
             shared.state = TerminalState::Running;
             shared.active_nonce = Some(nonce.clone());
+            shared.current_command = Some(command.to_string());
             shared.bump();
             (shared.stdout.next_seq(), shared.stderr.next_seq())
         };
+        *self.input.lock().await = sink.map(Arc::new);
 
-        let payload = command_payload(command, &nonce);
         let Some(writer) = core.writer.as_ref() else {
+            self.reset_after_unsent().await;
             return Err(ExecError::Tool(ToolError::Internal(format!(
                 "终端 {} 的通道已关闭",
                 self.id
@@ -954,6 +1444,7 @@ impl Terminal {
         };
         if let Err(error) = writer.data_bytes(payload).await {
             // 写失败说明命令没有进入连接，重连后重放不会造成重复副作用。
+            self.reset_after_unsent().await;
             return Err(ExecError::NotSent(
                 self.lost_error(format!("向终端 {} 写入命令失败：{error}", self.id)),
             ));
@@ -974,9 +1465,14 @@ impl Terminal {
         match waited {
             WaitOutcome::Frame | WaitOutcome::TimedOut => {
                 outcome.timed_out = matches!(waited, WaitOutcome::TimedOut);
+                if matches!(waited, WaitOutcome::Frame) {
+                    // 命令已结束：关掉 stdin 写端，别把残留输入留给下一条命令。
+                    self.close_input().await;
+                }
                 Ok(outcome)
             }
             WaitOutcome::Closed => {
+                self.close_input().await;
                 if self.confirm_connection_lost().await {
                     Err(ExecError::InFlight(self.lost_error(format!(
                         "终端 {} 的命令发出后连接断开（alive={alive}），结果不可判定",
@@ -1153,6 +1649,7 @@ impl Terminal {
 
     /// 让远端 shell 正常退出，并停掉读任务。
     async fn close(&self) {
+        self.close_input().await;
         // 先让可能在等待的 `terminal_wait` 看到终止并退出，而不是等到自己的超时。
         {
             let mut shared = lock_shared(&self.shared);
@@ -1177,6 +1674,7 @@ impl Terminal {
     /// 启动失败或被连接换代淘汰时的收尾：只关通道与读任务，不额外发 `exit`。
     /// 同时把终端标记为不可用，让可能存在的等待者立刻退出而不是等到自己的超时。
     async fn shutdown(&self) {
+        self.close_input().await;
         {
             let mut shared = lock_shared(&self.shared);
             shared.alive = false;
@@ -1318,16 +1816,21 @@ async fn wait_for_frame(
     }
 }
 
-/// 每个终端一个的读任务：跨块拼哨兵、按行累积输出、维护状态。
+/// 每个终端一个的读任务：跨块拼哨兵、按行累积输出、维护状态，并在看到 sudo 提示时
+/// 把该 host 的口令注入当前命令的 stdin。口令只写进输入通道，不进入任何缓冲。
 async fn reader_loop(
     mut read: ChannelReadHalf,
     shared: Arc<StdMutex<Shared>>,
     events: UnboundedSender<ReaderEvent>,
+    input: Arc<Mutex<Option<Arc<InputSink>>>>,
+    sudo_password: Option<Arc<Secret>>,
 ) {
     let mut pending: Vec<u8> = Vec::new();
     let mut buffered: Vec<ReaderEvent> = Vec::new();
     let mut exit_status: Option<i32> = None;
     let mut reason = "远端 shell 通道已关闭".to_string();
+    let mut scanner = PromptScanner::new(sudo_password.is_some());
+    let mut sudo_injected = false;
 
     loop {
         let Some(message) = read.wait().await else {
@@ -1336,22 +1839,47 @@ async fn reader_loop(
         };
         match message {
             ChannelMsg::Data { data } => {
-                let mut shared = lock_shared(&shared);
-                feed_stdout(&mut shared, &mut pending, data.as_ref(), &mut buffered);
-                if !data.is_empty() {
-                    shared.touch();
-                }
-                drop(shared);
+                let (framed, sudo_command) = {
+                    let mut shared = lock_shared(&shared);
+                    feed_stdout(&mut shared, &mut pending, data.as_ref(), &mut buffered);
+                    if !data.is_empty() {
+                        shared.touch();
+                    }
+                    // 只有命令原文里真的出现 sudo 才允许注入：命令自己的输出碰巧
+                    // 打印出类似提示时，不能把口令喂给它。
+                    let sudo_command = shared.current_command.as_deref().is_some_and(mentions_sudo);
+                    (!buffered.is_empty(), sudo_command)
+                };
                 for event in buffered.drain(..) {
                     let _ = events.send(event);
                 }
+                if framed {
+                    // 命令边界：关掉该命令的输入通道，并清掉上一轮的提示残留。
+                    sudo_injected = false;
+                    scanner.clear();
+                    close_input(&input).await;
+                    continue;
+                }
+                scanner.push(data.as_ref());
+                if !sudo_injected && sudo_command && scanner.matches() {
+                    sudo_injected = true;
+                    inject_sudo(&input, sudo_password.as_deref()).await;
+                }
             }
             ChannelMsg::ExtendedData { data, .. } => {
-                let mut shared = lock_shared(&shared);
-                if !data.is_empty() {
-                    shared.stderr.push_bytes(data.as_ref());
-                    shared.screen.push_bytes(data.as_ref());
-                    shared.touch();
+                let sudo_command = {
+                    let mut shared = lock_shared(&shared);
+                    if !data.is_empty() {
+                        shared.stderr.push_bytes(data.as_ref());
+                        shared.screen.push_bytes(data.as_ref());
+                        shared.touch();
+                    }
+                    shared.current_command.as_deref().is_some_and(mentions_sudo)
+                };
+                scanner.push(data.as_ref());
+                if !sudo_injected && sudo_command && scanner.matches() {
+                    sudo_injected = true;
+                    inject_sudo(&input, sudo_password.as_deref()).await;
                 }
             }
             ChannelMsg::ExitStatus {
@@ -1368,6 +1896,7 @@ async fn reader_loop(
         }
     }
 
+    close_input(&input).await;
     {
         let mut shared = lock_shared(&shared);
         if !pending.is_empty() {
@@ -1386,6 +1915,46 @@ async fn reader_loop(
         shared.bump();
     }
     let _ = events.send(ReaderEvent::Closed);
+}
+
+/// 关掉输入通道；`stdin` 写端关闭后远端 `cat` 退出，FIFO 上的读者读到 EOF。
+async fn close_input(input: &Mutex<Option<Arc<InputSink>>>) {
+    let sink = input.lock().await.take();
+    if let Some(sink) = sink {
+        sink.finish().await;
+    }
+}
+
+/// 把 sudo 口令写进当前命令的 stdin。没有口令或没有输入通道时什么也不做。
+/// 写入有上限：读任务不能因为一次慢写停止消费输出。
+async fn inject_sudo(input: &Mutex<Option<Arc<InputSink>>>, password: Option<&Secret>) {
+    let Some(password) = password else {
+        return;
+    };
+    let sink = input.lock().await.clone();
+    let Some(sink) = sink else {
+        return;
+    };
+    // 口令只在这一次写入里存在；`Zeroizing` 在离开作用域时清零。
+    let line = Zeroizing::new(format!("{}\n", password.expose()));
+    let _ = tokio::time::timeout(INJECT_TIMEOUT, sink.write(line.as_bytes())).await;
+}
+
+/// 命令里有没有真正的 `sudo` 调用：按命令段切分后只看每段的第一个词，
+/// 因此 `echo 'sudo ...'` 这类“提到但没调用”的命令不会触发口令注入。
+fn mentions_sudo(command: &str) -> bool {
+    command
+        .split([';', '&', '|', '(', ')', '\n'])
+        .any(|segment| {
+            let token = segment
+                .split_whitespace()
+                .find(|word| !word.contains('=') && !word.is_empty());
+            match token {
+                // 允许 `/usr/bin/sudo` 这种绝对路径写法。
+                Some(word) => word == "sudo" || word.ends_with("/sudo"),
+                None => false,
+            }
+        })
 }
 
 /// 向 stdout 喂数据：把「恰好是哨兵前缀」的尾巴留在 pending 里等下一块。
@@ -1426,6 +1995,7 @@ fn feed_stdout(
         }
         pending.drain(..frame.end);
         shared.active_nonce = None;
+        shared.current_command = None;
         shared.stdout.flush_partial();
         shared.stderr.flush_partial();
         shared.pwd = Some(frame.pwd);
@@ -1498,18 +2068,36 @@ fn new_nonce() -> String {
 
 /// 命令 + 哨兵。命令用 `eval` 包住：写错引号或语法不完整时只让 eval 报错，
 /// 后面的哨兵仍然会打印，桥不会因此永远等不到边界。
-fn command_payload(command: &str, nonce: &str) -> String {
-    let guarded = guard_stdin(command);
+///
+/// stdin 在 `eval` 这一层接到 FIFO（远端不支持 mkfifo 时退回 `/dev/null`），
+/// 因此整条命令都拿得到输入通道，而 shell 自己的命令流不受影响；命令内部自己的
+/// 重定向（`< file`、heredoc、管道）照旧优先。
+fn command_payload(command: &str, nonce: &str, fifo: Option<&str>) -> String {
+    let redirect = match fifo {
+        Some(path) => format!(" < {}", shell_quote(path)),
+        None => " < /dev/null".to_string(),
+    };
     format!(
-        "eval {quoted}\n{sentinel}",
-        quoted = shell_quote(&guarded),
+        "eval {quoted}{redirect}\n{sentinel}",
+        quoted = shell_quote(command.trim_end()),
         sentinel = sentinel_line(nonce)
     )
 }
 
-/// 只有哨兵的初始化命令：拿到初始 `$PWD` 与退出码。
-fn init_payload(nonce: &str) -> String {
-    sentinel_line(nonce)
+/// 初始化命令：建输入 FIFO 与 pid 文件、装 INT/EXIT 陷阱，最后打印哨兵拿初始目录与退出码。
+/// 所有失败都静默（信息留给 FIFO 探测与工具错误），不能污染屏幕。
+fn init_payload(nonce: &str, fifo: &FifoPaths) -> String {
+    let base = shell_quote(&fifo.base);
+    format!(
+        "__MCP_TMP={base}\n\
+rm -f \"$__MCP_TMP.in\" \"$__MCP_TMP.pid\" 2>/dev/null\n\
+echo $$ > \"$__MCP_TMP.pid\" 2>/dev/null\n\
+mkfifo -m 600 \"$__MCP_TMP.in\" 2>/dev/null\n\
+trap ':' INT\n\
+trap 'rm -f \"$__MCP_TMP.in\" \"$__MCP_TMP.pid\"' EXIT\n\
+{sentinel}",
+        sentinel = sentinel_line(nonce)
+    )
 }
 
 /// 结束哨兵行：`\x01MCPEND\x01<nonce>\x01<exit>\x01<pwd>\x01\n`。
@@ -1531,120 +2119,6 @@ fn shell_quote(value: &str) -> String {
     }
     quoted.push('\'');
     quoted
-}
-
-/// 给可能读 stdin 的命令补 ` < /dev/null`，否则 `cat`、`read` 会把后续哨兵读走。
-/// 与 legacy 的启发式一致：有 heredoc、已有输入重定向、末尾是后台符或最后一段有管道时不追加。
-fn guard_stdin(command: &str) -> String {
-    let trimmed = command.trim_end();
-    if trimmed.is_empty() {
-        return command.to_string();
-    }
-    let chars: Vec<char> = trimmed.chars().collect();
-    if has_heredoc(&chars) || has_input_redirect(&chars) {
-        return command.to_string();
-    }
-    if trimmed.ends_with('&') {
-        return command.to_string();
-    }
-    let segment_start = last_segment_start(&chars);
-    if segment_has_pipe(&chars[segment_start..]) {
-        return command.to_string();
-    }
-    format!("{trimmed} < /dev/null")
-}
-
-/// 在引号与转义之外扫描；`visit` 返回 true 时提前结束。
-fn scan_unquoted(chars: &[char], mut visit: impl FnMut(usize) -> bool) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
-        if ch == '\\' && !in_single {
-            index += 2;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
-            index += 1;
-            continue;
-        }
-        if ch == '"' && !in_single {
-            in_double = !in_double;
-            index += 1;
-            continue;
-        }
-        if !in_single && !in_double && visit(index) {
-            return true;
-        }
-        index += 1;
-    }
-    false
-}
-
-fn last_segment_start(chars: &[char]) -> usize {
-    let mut start = 0;
-    scan_unquoted(chars, |index| match chars[index] {
-        ';' | '\n' => {
-            start = index + 1;
-            false
-        }
-        '&' if chars.get(index + 1) == Some(&'&') => {
-            start = index + 2;
-            false
-        }
-        '|' if chars.get(index + 1) == Some(&'|') => {
-            start = index + 2;
-            false
-        }
-        _ => false,
-    });
-    start
-}
-
-fn segment_has_pipe(segment: &[char]) -> bool {
-    scan_unquoted(segment, |index| {
-        segment[index] == '|'
-            && segment.get(index + 1) != Some(&'|')
-            && (index == 0 || segment.get(index - 1) != Some(&'|'))
-    })
-}
-
-fn has_input_redirect(chars: &[char]) -> bool {
-    scan_unquoted(chars, |index| {
-        if chars[index] != '<' {
-            return false;
-        }
-        let next_is_redirect_syntax = matches!(chars.get(index + 1), Some(&'<' | &'&' | &'('));
-        if next_is_redirect_syntax {
-            return false;
-        }
-        match index.checked_sub(1).and_then(|prev| chars.get(prev)) {
-            // 开头就是重定向：`< input`。
-            None => true,
-            // `2<file`、`x<file` 这类按既有行为不视为「已有输入重定向」。
-            Some(previous) => {
-                !previous.is_ascii_alphanumeric() && *previous != '_' && *previous != '<'
-            }
-        }
-    })
-}
-
-fn has_heredoc(chars: &[char]) -> bool {
-    scan_unquoted(chars, |index| {
-        if chars.get(index) != Some(&'<') || chars.get(index + 1) != Some(&'<') {
-            return false;
-        }
-        let mut cursor = index + 2;
-        if matches!(chars.get(cursor), Some('-' | '\'')) {
-            cursor += 1;
-        }
-        while matches!(chars.get(cursor), Some(ch) if ch.is_whitespace()) {
-            cursor += 1;
-        }
-        matches!(chars.get(cursor), Some(ch) if ch.is_ascii_alphanumeric() || *ch == '_')
-    })
 }
 
 /// 有界行缓冲：每个流只保留最近 `max_lines` 行，同时给出单调递增的行号。
@@ -1865,23 +2339,55 @@ mod tests {
 
     #[test]
     fn payload_wraps_command_and_appends_sentinel() {
-        let payload = command_payload("cd /tmp && pwd", "n0nce");
-        assert!(payload.starts_with("eval 'cd /tmp && pwd < /dev/null'\n"));
+        let payload = command_payload("cd /tmp && pwd", "n0nce", Some("/tmp/x.in"));
+        assert!(payload.starts_with("eval 'cd /tmp && pwd' < '/tmp/x.in'\n"));
         assert!(payload.contains("\\001MCPEND\\001n0nce\\001"));
         assert!(payload.ends_with("\n"));
     }
 
     #[test]
-    fn stdin_guard_skips_heredocs_pipes_and_redirections() {
-        assert_eq!(guard_stdin("cat"), "cat < /dev/null");
-        assert_eq!(guard_stdin("cat <<EOF\nhi\nEOF"), "cat <<EOF\nhi\nEOF");
-        assert_eq!(guard_stdin("wc -l < input"), "wc -l < input");
-        assert_eq!(guard_stdin("echo hi | cat"), "echo hi | cat");
-        assert_eq!(guard_stdin("sleep 1 &"), "sleep 1 &");
-        assert_eq!(
-            guard_stdin("printf 'a < b; | c'"),
-            "printf 'a < b; | c' < /dev/null"
-        );
+    fn payload_without_fifo_falls_back_to_dev_null() {
+        // 远端没有 mkfifo 时命令仍然不能碰命令流（shell 的 stdin）。
+        let payload = command_payload("cat", "n0nce", None);
+        assert!(payload.starts_with("eval 'cat' < /dev/null\n"));
+    }
+
+    #[test]
+    fn init_payload_creates_fifo_and_pid_file() {
+        let fifo = FifoPaths::new("abc");
+        let payload = init_payload("n0nce", &fifo);
+        assert!(payload.contains("mkfifo -m 600 \"$__MCP_TMP.in\""));
+        assert!(payload.contains("echo $$ > \"$__MCP_TMP.pid\""));
+        assert!(payload.contains("trap ':' INT"));
+        assert!(payload.ends_with(&sentinel_line("n0nce")));
+    }
+
+    #[test]
+    fn sudo_prompt_is_detected_across_chunks_without_false_positives() {
+        let mut scanner = PromptScanner::new(true);
+        scanner.push(b"[sudo] passw");
+        assert!(!scanner.matches(), "提示被拆开时不能提前匹配");
+        scanner.push(b"ord for bridge: ");
+        assert!(scanner.matches());
+
+        let mut scanner = PromptScanner::new(true);
+        scanner.push(b"normal output\nPassword: ");
+        assert!(scanner.matches());
+
+        let mut disabled = PromptScanner::new(false);
+        disabled.push(b"[sudo] password for bridge: ");
+        assert!(!disabled.matches(), "没配口令时不做匹配");
+    }
+
+    #[test]
+    fn sudo_injection_only_targets_commands_that_mention_sudo() {
+        assert!(mentions_sudo("sudo -S id"));
+        assert!(mentions_sudo("sudo -k; sudo -S id"));
+        assert!(mentions_sudo("/usr/bin/sudo -S id"));
+        assert!(!mentions_sudo("echo '[sudo] password for x'"));
+        assert!(!mentions_sudo("printf 'password:'"));
+        assert!(!mentions_sudo("grep -n sudo /var/log/auth.log"));
+        assert!(mentions_sudo("cd /tmp && sudo -S id"));
     }
 
     fn test_buffer(max_lines: usize) -> OutputBuffer {

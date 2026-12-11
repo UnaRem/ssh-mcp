@@ -92,17 +92,30 @@ impl Mcp {
         known_hosts_entry: Option<&str>,
         policy_config: Option<&str>,
     ) -> Self {
-        Self::start_full(password, known_hosts_entry, policy_config, None, None, None)
+        Self::start_full(
+            password,
+            known_hosts_entry,
+            policy_config,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// 用自定义本地凭据文件启动（验证 sudo 注入的开关与口令）。
+    fn start_with_credentials(password: &str, credentials: &str) -> Self {
+        Self::start_full(password, None, None, None, None, None, Some(credentials))
     }
 
     /// 用指定 Web 观察页端口启动（`None` 使用系统分配的端口，避免用例互相抢占 9527）。
     fn start_with_web_port(password: &str, web_port: Option<u16>) -> Self {
-        Self::start_full(password, None, None, None, None, web_port)
+        Self::start_full(password, None, None, None, None, web_port, None)
     }
 
     /// 用自定义审计路径启动（验证写失败不阻断调用）。
     fn start_with_audit(password: &str, audit_path: PathBuf) -> Self {
-        Self::start_full(password, None, None, Some(audit_path), None, None)
+        Self::start_full(password, None, None, Some(audit_path), None, None, None)
     }
 
     /// 用自定义策略配置启动，并把回看落盘目录注入临时目录。
@@ -111,7 +124,15 @@ impl Mcp {
         policy_config: Option<&str>,
         spill_dir: PathBuf,
     ) -> Self {
-        Self::start_full(password, None, policy_config, None, Some(spill_dir), None)
+        Self::start_full(
+            password,
+            None,
+            policy_config,
+            None,
+            Some(spill_dir),
+            None,
+            None,
+        )
     }
 
     /// 审计文件固定落在工作目录里，避免用例写到用户 home。
@@ -126,6 +147,7 @@ impl Mcp {
         audit_path: Option<PathBuf>,
         spill_dir: Option<PathBuf>,
         web_port: Option<u16>,
+        credentials: Option<&str>,
     ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
@@ -148,6 +170,14 @@ impl Mcp {
             }
             None => work_dir.join("policy_missing.toml"),
         };
+        let credentials_path = work_dir.join("credentials.toml");
+        let credentials_path = match credentials {
+            Some(content) => {
+                std::fs::write(&credentials_path, content).expect("写入本地凭据");
+                credentials_path
+            }
+            None => work_dir.join("credentials_missing.toml"),
+        };
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_ssh-bridge"));
         // 隔离开发机的按主机口令与本地凭据文件，避免测试被宿主环境污染。
@@ -167,10 +197,7 @@ impl Mcp {
             .env("SSH_BRIDGE_SSH_CONFIG", &ssh_config)
             .env("SSH_BRIDGE_CONFIG", &policy_config_path)
             .env("SSH_BRIDGE_AUDIT", &audit_path)
-            .env(
-                "SSH_BRIDGE_LOCAL_CONFIG",
-                work_dir.join("credentials_missing.toml"),
-            )
+            .env("SSH_BRIDGE_LOCAL_CONFIG", &credentials_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -302,6 +329,19 @@ impl Mcp {
             arguments["lines"] = json!(lines);
         }
         self.call("terminal_screen", arguments)
+    }
+
+    /// 调 `terminal_input`；参数形状由调用方决定（data / keys 二选一）。
+    fn input(&mut self, host: &str, terminal: Option<&str>, arguments: Value) -> Value {
+        let mut arguments = match arguments {
+            Value::Object(map) => map,
+            other => panic!("terminal_input 参数必须是对象：{other}"),
+        };
+        arguments.insert("host".to_string(), json!(host));
+        if let Some(terminal) = terminal {
+            arguments.insert("terminal".to_string(), json!(terminal));
+        }
+        self.call("terminal_input", Value::Object(arguments))
     }
 
     /// 调 `transfer`：参数形状由调用方决定。
@@ -460,6 +500,7 @@ fn tool_contract_is_served_over_stdio() {
         [
             "terminal",
             "terminal_exec",
+            "terminal_input",
             "terminal_screen",
             "terminal_wait",
             "transfer"
@@ -587,6 +628,50 @@ fn tool_contract_is_served_over_stdio() {
         .collect();
     kinds.sort_unstable();
     assert_eq!(kinds, ["exit", "idle", "pattern"]);
+
+    let input = tool_by_name(tools, "terminal_input");
+    let schema = input
+        .get("inputSchema")
+        .expect("terminal_input 工具应带 inputSchema");
+    let properties = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .expect("terminal_input inputSchema 应有 properties");
+    let mut parameter_names: Vec<&str> = properties.keys().map(String::as_str).collect();
+    parameter_names.sort_unstable();
+    assert_eq!(parameter_names, ["data", "host", "keys", "terminal"]);
+    let mut required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .expect("terminal_input inputSchema 应有 required")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    required.sort_unstable();
+    assert_eq!(required, ["host"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&Value::Bool(false)),
+        "terminal_input 的未知参数必须在 schema 层被拒绝"
+    );
+    let shapes = schema
+        .get("oneOf")
+        .and_then(Value::as_array)
+        .expect("terminal_input 应声明 data 与 keys 二选一");
+    assert_eq!(shapes.len(), 2, "data 与 keys 必须互斥：{shapes:?}");
+    let keys = properties.get("keys").expect("terminal_input 应有 keys");
+    assert_eq!(keys.get("maxItems"), Some(&json!(8)));
+    assert_eq!(keys.get("minItems"), Some(&json!(1)));
+    let mut variants: Vec<&str> = keys
+        .get("items")
+        .and_then(|items| items.get("oneOf"))
+        .and_then(Value::as_array)
+        .expect("keys 应是 oneOf 枚举")
+        .iter()
+        .filter_map(|variant| variant.get("const").and_then(Value::as_str))
+        .collect();
+    variants.sort_unstable();
+    assert_eq!(variants, ["ctrl-c", "ctrl-d"]);
 
     let transfer = tool_by_name(tools, "transfer");
     let schema = transfer
@@ -2954,6 +3039,354 @@ fn transfer_size_limits_report_actual_bytes() {
     );
 
     let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+/// 交互式命令拿到输入后继续、给出预期退出码，并且输入不会变成下一条命令。
+#[test]
+fn input_answers_interactive_read_and_never_becomes_a_command() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let blocked = mcp.exec(&host, "read -p 'confirm: ' x; echo got:$x", Some(500));
+    assert_not_error(&blocked);
+    let payload = structured(&blocked);
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(true)),
+        "没有输入时 read 应阻塞到超时：{payload}"
+    );
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("RUNNING"),
+        "阻塞中的命令应让终端停在 RUNNING：{payload}"
+    );
+    let sent = mcp.input(&host, None, json!({ "data": "y\n" }));
+    assert_ok(&sent);
+    assert_eq!(
+        structured(&sent).get("bytes"),
+        Some(&json!(2)),
+        "应报告写入的两个字节：{sent}"
+    );
+
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
+    let payload = structured(&exited);
+    assert_eq!(payload.get("state").and_then(Value::as_str), Some("IDLE"));
+    assert_eq!(payload.get("last_exit_code"), Some(&json!(0)));
+
+    let screen = mcp.screen(&host, None, None, Some(50));
+    assert!(
+        screen_text(&screen).contains("got:y"),
+        "输入应被 read 读走并进入命令输出：{}",
+        screen_text(&screen)
+    );
+
+    // 输入没有变成下一条命令：后续命令的输出里不应出现任何被当成命令的痕迹。
+    let after = mcp.exec(&host, "echo TRAIL", Some(5000));
+    assert_ok(&after);
+    assert_eq!(stdout_of(&after), "TRAIL\n", "命令边界必须干净：{after}");
+}
+
+/// ctrl-c 中断长命令：终端回到 IDLE，退出码 130，后续命令照常执行。
+#[test]
+fn ctrl_c_interrupts_running_command_and_terminal_returns_to_idle() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let pending = mcp.exec(&host, "sleep 30", Some(300));
+    assert_not_error(&pending);
+    assert_eq!(
+        structured(&pending).get("timed_out"),
+        Some(&json!(true)),
+        "sleep 30 应在 300ms 后超时：{pending}"
+    );
+    assert_eq!(
+        structured(&pending).get("state").and_then(Value::as_str),
+        Some("RUNNING")
+    );
+
+    let sent = mcp.input(&host, None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&sent);
+    let payload = structured(&sent);
+    assert_eq!(payload.get("interrupted"), Some(&json!(true)));
+    assert_eq!(payload.get("keys"), Some(&json!(["ctrl-c"])));
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("IDLE"),
+        "ctrl-c 返回时终端应已回到 IDLE：{payload}"
+    );
+
+    // 被中断的命令退出码应为 130。此时终端已 IDLE，wait 立即返回；
+    // 必须在跑下一条命令之前断言，否则 last_exit_code 会被新命令覆盖。
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
+    let payload = structured(&exited);
+    assert_eq!(
+        payload.get("last_exit_code"),
+        Some(&json!(130)),
+        "被 SIGINT 结束的命令退出码应为 130：{payload}"
+    );
+
+    // 紧接着就能执行下一条命令，不必再等。
+    let after = mcp.exec(&host, "echo ok", Some(5000));
+    assert_ok(&after);
+    assert_eq!(stdout_of(&after), "ok\n");
+}
+
+/// ctrl-d 关闭 stdin：等输入的 cat 读到 EOF 后正常结束。
+#[test]
+fn ctrl_d_closes_stdin_and_ends_cat() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let blocked = mcp.exec(&host, "cat", Some(500));
+    assert_not_error(&blocked);
+    assert_eq!(
+        structured(&blocked).get("timed_out"),
+        Some(&json!(true)),
+        "cat 应等输入而不是立刻 EOF：{blocked}"
+    );
+
+    let sent = mcp.input(&host, None, json!({ "keys": ["ctrl-d"] }));
+    assert_ok(&sent);
+    assert_eq!(structured(&sent).get("eof"), Some(&json!(true)));
+
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
+    let payload = structured(&exited);
+    assert_eq!(payload.get("state").and_then(Value::as_str), Some("IDLE"));
+    assert_eq!(payload.get("last_exit_code"), Some(&json!(0)));
+
+    let after = mcp.exec(&host, "echo ok", Some(5000));
+    assert_ok(&after);
+    assert_eq!(stdout_of(&after), "ok\n");
+}
+
+/// 终端不在跑命令时拒绝输入：不排队，也不影响下一条命令。
+#[test]
+fn input_on_idle_terminal_is_rejected_instead_of_queued() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let rejected = mcp.input(&host, None, json!({ "data": "echo PWNED\n" }));
+    assert!(is_error(&rejected), "IDLE 时发输入应报错：{rejected}");
+    assert_eq!(
+        structured(&rejected).get("code").and_then(Value::as_str),
+        Some("bad_input"),
+        "应返回 bad_input：{rejected}"
+    );
+
+    let both = mcp.exec(&host, "sleep 30", Some(200));
+    assert_not_error(&both);
+    let rejected = mcp.input(&host, None, json!({ "data": "x", "keys": ["ctrl-c"] }));
+    assert_eq!(
+        structured(&rejected).get("code").and_then(Value::as_str),
+        Some("bad_input"),
+        "data 与 keys 同时出现应被拒绝：{rejected}"
+    );
+    // 收尾：真的中断掉 sleep，别把 RUNNING 留给后续调用。
+    let interrupted = mcp.input(&host, None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&interrupted);
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
+
+    // 被拒绝的输入没有排队：下一条命令读不到任何东西。
+    let ran = mcp.exec(&host, "read -t 1 x; echo done:$?", Some(5000));
+    assert_ok(&ran);
+    assert!(
+        !stdout_of(&ran).contains("PWNED"),
+        "被拒绝的输入不得变成下一条命令：{ran}"
+    );
+    assert!(
+        !stdout_of(&ran).starts_with("done:0"),
+        "read 不应读到任何排队输入：{ran}"
+    );
+}
+
+/// 没被命令读走的输入不会留在 FIFO 里变成下一条命令。
+#[test]
+fn unconsumed_input_is_discarded_at_the_command_boundary() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let pending = mcp.exec(&host, "sleep 30", Some(300));
+    assert_not_error(&pending);
+    assert_eq!(
+        structured(&pending).get("state").and_then(Value::as_str),
+        Some("RUNNING")
+    );
+
+    // sleep 不读 stdin：这些字节留在 FIFO 缓冲里。
+    let sent = mcp.input(&host, None, json!({ "data": "echo PWNED\n" }));
+    assert_ok(&sent);
+
+    let interrupted = mcp.input(&host, None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&interrupted);
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
+    assert_eq!(
+        structured(&exited).get("state").and_then(Value::as_str),
+        Some("IDLE")
+    );
+
+    let after = mcp.exec(&host, "echo AFTER", Some(5000));
+    assert_ok(&after);
+    assert_eq!(stdout_of(&after), "AFTER\n");
+    let screen = mcp.screen(&host, None, None, Some(100));
+    assert!(
+        !screen_text(&screen).contains("PWNED"),
+        "残留输入不得被执行或回显：{}",
+        screen_text(&screen)
+    );
+}
+
+/// 构造本地凭据：只配 sudo 口令与注入开关。
+fn sudo_credentials(host: &str, password: &str, allow: bool) -> String {
+    format!("[hosts.\"{host}\"]\nsudo_password = \"{password}\"\nallow_sudo_injection = {allow}\n")
+}
+
+/// allow_sudo_injection=true：sudo 提示出现后口令自动填进去，命令成功，
+/// 且口令不出现在结果、屏幕与审计里。
+#[test]
+fn sudo_prompt_is_answered_silently_when_injection_is_allowed() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let host = target.spec();
+    let credentials = sudo_credentials(&host, &target.password, true);
+    let mut mcp = Mcp::start_with_credentials(&target.password, &credentials);
+    mcp.initialize();
+
+    // sudo -k 清掉可能残留的时间戳，确保这次一定出现口令提示。
+    let result = mcp.exec(&host, "sudo -k; sudo -S id", Some(5000));
+    assert_ok(&result);
+    let payload = structured(&result);
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(false)),
+        "注入后 sudo 应在超时前结束：{payload}"
+    );
+    assert_eq!(
+        payload.get("last_exit_code"),
+        Some(&json!(0)),
+        "注入口令后 sudo 应成功：{payload}"
+    );
+    assert!(
+        stdout_of(&result).contains("uid=0"),
+        "sudo id 应给出 root 身份：{}",
+        stdout_of(&result)
+    );
+
+    let screen = mcp.screen(&host, None, None, Some(200));
+    let screen_text = screen_text(&screen).to_string();
+    let rendered = serde_json::to_string(&result).expect("结果应可序列化");
+    assert!(
+        !rendered.contains(&target.password),
+        "返回体不得出现 sudo 口令：{rendered}"
+    );
+    assert!(
+        !screen_text.contains(&target.password),
+        "屏幕不得出现 sudo 口令：{screen_text}"
+    );
+    let audit = std::fs::read_to_string(mcp.audit_path()).expect("审计文件应可读");
+    assert!(
+        !audit.contains(&target.password),
+        "审计不得出现 sudo 口令：{audit}"
+    );
+}
+
+/// allow_sudo_injection=false：提示出现也不注入，sudo 一直等口令。
+#[test]
+fn sudo_prompt_is_not_answered_when_injection_is_disabled() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let host = target.spec();
+    let credentials = sudo_credentials(&host, &target.password, false);
+    let mut mcp = Mcp::start_with_credentials(&target.password, &credentials);
+    mcp.initialize();
+
+    let blocked = mcp.exec(&host, "sudo -k; sudo -S id", Some(1200));
+    assert_not_error(&blocked);
+    let payload = structured(&blocked);
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(true)),
+        "关闭注入时 sudo 应一直等口令：{payload}"
+    );
+    assert_eq!(
+        payload.get("state").and_then(Value::as_str),
+        Some("RUNNING")
+    );
+    assert!(
+        !stdout_of(&blocked).contains("uid=0"),
+        "关闭注入时不得提权成功：{blocked}"
+    );
+
+    // 收尾：中断等待口令的 sudo，让终端回到 IDLE。
+    let interrupted = mcp.input(&host, None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&interrupted);
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
+    assert_eq!(
+        structured(&exited).get("state").and_then(Value::as_str),
+        Some("IDLE")
+    );
+
+    let screen = mcp.screen(&host, None, None, Some(200));
+    let text = screen_text(&screen).to_string();
+    assert!(!text.contains("uid=0"), "屏幕不应出现 root 身份：{text}");
+    assert!(
+        !text.contains(&target.password),
+        "屏幕不得出现 sudo 口令：{text}"
+    );
+}
+
+/// allow_sudo_injection=true 但没配 sudo_password：同样不注入。
+#[test]
+fn sudo_prompt_is_not_answered_without_a_configured_password() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let host = target.spec();
+    let credentials = format!("[hosts.\"{host}\"]\nallow_sudo_injection = true\n");
+    let mut mcp = Mcp::start_with_credentials(&target.password, &credentials);
+    mcp.initialize();
+
+    let blocked = mcp.exec(&host, "sudo -k; sudo -S id", Some(1200));
+    assert_not_error(&blocked);
+    let payload = structured(&blocked);
+    assert_eq!(
+        payload.get("timed_out"),
+        Some(&json!(true)),
+        "没配口令时 sudo 应一直等口令：{payload}"
+    );
+    assert!(!stdout_of(&blocked).contains("uid=0"));
+
+    let interrupted = mcp.input(&host, None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&interrupted);
+    let exited = mcp.wait(&host, None, "exit", None, None, Some(5000));
+    assert_ok(&exited);
 }
 
 /// 读取审计文件并逐行解析；任何一行不合法都算缺陷。

@@ -1,8 +1,9 @@
 //! MCP 工具面：标准输入输出上的 JSON-RPC 服务。
 //!
-//! 当前暴露五个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）、
-//! `terminal_screen`（读取可见屏幕）、`terminal_wait`（在服务端等待条件成立）与
-//! `transfer`（经 SFTP 批量上传 / 下载并核对两端 sha256）。
+//! 当前暴露六个工具：`terminal_exec`（执行）、`terminal`（创建 / 列出 / 关闭终端）、
+//! `terminal_screen`（读取可见屏幕）、`terminal_wait`（在服务端等待条件成立）、
+//! `terminal_input`（向运行中的命令发输入或控制键）与 `transfer`
+//! （经 SFTP 批量上传 / 下载并核对两端 sha256）。
 //! 命令失败、超时与截断都以结果字段表达，只有请求本身不成立时才返回工具错误。
 //!
 //! 每次工具调用结束后追加一行 JSON 审计（位置见 [`crate::audit`]）；被策略拒绝的
@@ -30,9 +31,9 @@ use crate::policy::{self, Decision, PolicyConfig, PolicyMode};
 use crate::scrollback::ScrollbackSettings;
 use crate::ssh::SshPool;
 use crate::terminal::{
-    DEFAULT_QUIET_MS, DEFAULT_SCREEN_LINES, DEFAULT_WAIT_TIMEOUT_MS, MAX_QUIET_MS,
-    MAX_SCREEN_LINES_RETURN, MAX_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS, TerminalInfo, TerminalPool,
-    WaitCondition, WaitRequest,
+    ControlKey, DEFAULT_QUIET_MS, DEFAULT_SCREEN_LINES, DEFAULT_WAIT_TIMEOUT_MS, InputRequest,
+    MAX_INPUT_BYTES, MAX_INPUT_KEYS, MAX_QUIET_MS, MAX_SCREEN_LINES_RETURN, MAX_TIMEOUT_MS,
+    MAX_WAIT_TIMEOUT_MS, TerminalInfo, TerminalPool, WaitCondition, WaitRequest,
 };
 use crate::transfer::TransferParams;
 use crate::web::{self, WebConfig};
@@ -132,6 +133,46 @@ struct TerminalWaitParams {
     /// 等待上限（毫秒），默认 30000，上限 120000；超出只截断并回报。
     #[schemars(range(min = 1))]
     timeout_ms: Option<u64>,
+}
+
+/// `terminal_input` 支持的控制键；其它值在反序列化阶段就被拒绝。
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+#[schemars(inline)]
+enum InputKey {
+    /// 向当前命令的进程组发 SIGINT，命令中断后终端回到 IDLE。
+    CtrlC,
+    /// 关闭当前命令的 stdin，让远端读到 EOF。
+    CtrlD,
+}
+
+impl InputKey {
+    fn to_control(self) -> ControlKey {
+        match self {
+            Self::CtrlC => ControlKey::CtrlC,
+            Self::CtrlD => ControlKey::CtrlD,
+        }
+    }
+}
+
+/// `terminal_input` 的参数：`data` 与 `keys` 严格互斥（schema 用 oneOf 表达）。
+/// 输入只写给正在运行的命令，不排队、也不会变成下一条命令。
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(extend(
+    "additionalProperties" = false,
+    "oneOf" = [{ "required": ["data"] }, { "required": ["keys"] }]
+))]
+struct TerminalInputParams {
+    /// ~/.ssh/config 里的 Host 别名，或 user@host:port 形式的直接目标。
+    host: String,
+    /// 目标终端 id；省略时落到该主机的默认终端 `main`。
+    terminal: Option<String>,
+    /// 原样写入当前命令 stdin 的文本（不追加换行），上限 65536 字节；与 keys 互斥。
+    data: Option<String>,
+    /// 按顺序执行的控制键：ctrl-c | ctrl-d，最多 8 个；与 data 互斥。
+    #[schemars(length(min = 1, max = 8))]
+    keys: Option<Vec<InputKey>>,
 }
 
 #[derive(Clone)]
@@ -261,6 +302,27 @@ impl SshBridge {
             command: None,
         };
         let outcome = self.wait_for(params).await;
+        let notice = self.reset_notice(&host).await;
+        self.finish(call, started, outcome, notice)
+    }
+
+    #[tool(
+        name = "terminal_input",
+        description = "向终端上正在运行的命令发送输入，用来从交互式阻塞里脱身。host 可为别名或 user@host:port；terminal 省略时落到默认终端 main。参数二选一：data 原样写入该命令的 stdin（不追加换行，可写 \"y\\n\" 这类确认），上限 65536 字节；keys 是控制键数组（ctrl-c：向命令所在进程组发 SIGINT，命令中断、终端回到 IDLE，退出码通常是 130；ctrl-d：关闭 stdin 让命令读到 EOF），按数组顺序执行，最多 8 个。输入只写给当前 RUNNING 的命令：终端 IDLE 或没有输入通道时返回 bad_input，绝不排队、也不会变成下一条命令。准备工作把该 host 的 sudo 口令经 stdin 送进命令（不进入屏幕、结果或审计）。Keywords: ssh, terminal, input, stdin, ctrl-c, interrupt, sudo"
+    )]
+    async fn terminal_input(
+        &self,
+        Parameters(params): Parameters<TerminalInputParams>,
+    ) -> Result<CallToolResult, CallToolResult> {
+        let started = Instant::now();
+        let host = params.host.clone();
+        let call = AuditCall {
+            tool: "terminal_input",
+            host: Some(host.clone()),
+            terminal: params.terminal.clone(),
+            command: None,
+        };
+        let outcome = self.send_input(params).await;
         let notice = self.reset_notice(&host).await;
         self.finish(call, started, outcome, notice)
     }
@@ -634,6 +696,67 @@ impl SshBridge {
         Ok(payload)
     }
 
+    /// 向运行中的命令发送输入：data 与 keys 严格二选一，其余情况在派发前拒绝。
+    async fn send_input(&self, params: TerminalInputParams) -> Result<Value, ToolError> {
+        let request = match (params.data, params.keys) {
+            (Some(data), None) => {
+                if data.is_empty() {
+                    return Err(ToolError::BadInput(
+                        "data 不能为空；要发送换行请显式传 \"\\n\"".to_string(),
+                    ));
+                }
+                if data.len() > MAX_INPUT_BYTES {
+                    return Err(ToolError::BadInput(format!(
+                        "data 最长 {MAX_INPUT_BYTES} 字节，收到 {} 字节；输入不做截断",
+                        data.len()
+                    )));
+                }
+                InputRequest::Data(data)
+            }
+            (None, Some(keys)) => {
+                if keys.is_empty() {
+                    return Err(ToolError::BadInput(
+                        "keys 不能为空数组；至少给一个 ctrl-c 或 ctrl-d".to_string(),
+                    ));
+                }
+                if keys.len() > MAX_INPUT_KEYS {
+                    return Err(ToolError::BadInput(format!(
+                        "keys 最多 {MAX_INPUT_KEYS} 个，收到 {} 个",
+                        keys.len()
+                    )));
+                }
+                InputRequest::Keys(keys.into_iter().map(InputKey::to_control).collect())
+            }
+            (Some(_), Some(_)) => {
+                return Err(ToolError::BadInput(
+                    "data 与 keys 互斥：一次调用只能发数据或控制键".to_string(),
+                ));
+            }
+            (None, None) => {
+                return Err(ToolError::BadInput(
+                    "需要 data 或 keys 之一：data 原样写入命令 stdin，keys 发送 ctrl-c / ctrl-d"
+                        .to_string(),
+                ));
+            }
+        };
+
+        let target = self.config.resolve(&params.host)?;
+        let outcome = self
+            .terminals
+            .input(&target, params.terminal.as_deref(), request)
+            .await?;
+        Ok(json!({
+            "ok": true,
+            "host": target.key(),
+            "terminal": outcome.terminal,
+            "state": outcome.state,
+            "bytes": outcome.bytes,
+            "keys": outcome.keys,
+            "interrupted": outcome.interrupted,
+            "eof": outcome.eof,
+        }))
+    }
+
     /// 传输入口：先解析两种参数形状，再按 host 解析生效策略与沙箱。
     async fn transfer_entries(&self, params: TransferParams) -> Result<Value, ToolError> {
         let request = params.into_request()?;
@@ -849,6 +972,7 @@ mod tests {
             [
                 "terminal",
                 "terminal_exec",
+                "terminal_input",
                 "terminal_screen",
                 "terminal_wait",
                 "transfer"
@@ -902,6 +1026,41 @@ mod tests {
             Some(&Value::Bool(false)),
             "未知参数必须在 schema 层被拒绝"
         );
+
+        let input = tool_by_name("terminal_input");
+        assert_eq!(
+            parameter_names(&input),
+            ["data", "host", "keys", "terminal"]
+        );
+        assert_eq!(required_names(&input), ["host"]);
+        assert_eq!(
+            input.input_schema.get("additionalProperties"),
+            Some(&Value::Bool(false)),
+            "未知参数必须在 schema 层被拒绝"
+        );
+        let shapes = input
+            .input_schema
+            .get("oneOf")
+            .and_then(Value::as_array)
+            .expect("terminal_input 应声明 data 与 keys 二选一");
+        assert_eq!(shapes.len(), 2, "data 与 keys 必须互斥：{shapes:?}");
+        let keys = input
+            .input_schema
+            .get("properties")
+            .and_then(|properties| properties.get("keys"))
+            .expect("terminal_input 应有 keys");
+        assert_eq!(keys.get("maxItems"), Some(&json!(8)));
+        assert_eq!(keys.get("minItems"), Some(&json!(1)));
+        let mut variants: Vec<&str> = keys
+            .get("items")
+            .and_then(|items| items.get("oneOf"))
+            .and_then(Value::as_array)
+            .expect("keys 应是 oneOf 枚举")
+            .iter()
+            .filter_map(|variant| variant.get("const").and_then(Value::as_str))
+            .collect();
+        variants.sort_unstable();
+        assert_eq!(variants, ["ctrl-c", "ctrl-d"]);
 
         let transfer = tool_by_name("transfer");
         assert_eq!(

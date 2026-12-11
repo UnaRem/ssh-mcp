@@ -5,23 +5,31 @@
 
 **Blocked by:** 04
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 新增工具 `terminal_input`，参数 `{ host, terminal?, data?, keys? }`，`keys` 至少支持 `ctrl-c`/`ctrl-d`
-- [ ] 对运行中的命令发送 Ctrl+C 能中断它，终端回到 `IDLE`，后续命令可执行
-- [ ] 交互确认：命令读 stdin 时发送 `y\n`，命令继续并给出预期的退出码
-- [ ] 输入不会被当作下一条命令解析（与命令边界哨兵互不污染）
-- [ ] sudo 提示符（`[sudo] password for` 等）出现时，按 host 开关（票 08 提供）自动注入提权口令并回车
-- [ ] 注入的口令不出现在屏幕缓冲、工具返回与日志里；关闭开关的主机不会被自动填充
-- [ ] 契约测试把工具面更新为 6 个（本票后 `terminal_input` 落位）
+- [x] 新增工具 `terminal_input`，参数 `{ host, terminal?, data?, keys? }`，`keys` 支持 `ctrl-c`/`ctrl-d`，与 `data` 互斥
+- [x] 对运行中的命令发送 Ctrl+C 能中断它，终端回到 `IDLE`，后续命令可执行（被中断命令退出码 130）
+- [x] 交互确认：命令读 stdin 时发送 `y\n`，命令继续并给出预期退出码
+- [x] 输入不会被当作下一条命令解析（写入的是命令的 stdin，不是命令流）
+- [x] sudo 提示符出现时，按 host 开关（票 08 提供）自动注入提权口令并回车
+- [x] 注入的口令不出现在屏幕缓冲、工具返回与日志里；关闭开关的主机不会被自动填充
+- [x] 契约测试把工具面更新为 6 个（`terminal_input` 落位）
 
-## 设计前提
+## 实现要点
 
-当前终端是 `bash --noprofile --norc -s` 的 exec 通道，stdin 被命令流占用，无法注入。
-两条路线，选定后写进票内：
+- 命令流仍走 shell 的 stdin；每条命令的 stdin 接远端 FIFO，`terminal_input` 向该 FIFO 写入——因此两流分离与哨兵边界不变。
+- `ctrl-c` 走一条短控制通道，向远端 shell 所在进程组发 SIGINT（shell 装了 INT 陷阱，自己存活），命令以 130 结束。
+- `ctrl-d` 关闭 FIFO 写端，让命令读到 EOF。
+- sudo 提示符在输出流中匹配，命中且该 host 允许提权时把口令写入同一 FIFO；口令不进屏幕、返回体与审计。
 
-1. **PTY 终端**：交互与信号天然可用，但 stdout/stderr 合并、命令回显进屏幕——与既有「两流分离」的验收冲突。
-2. **无 PTY + 边通道**：命令流走独立命名管道，每条命令的 stdin 另接可写 FIFO；Ctrl+C 用信号送进程组。
-   保留分离，但实现复杂、依赖远端 `mkfifo`。
+## 验证记录
 
-选 1 需要在 spec 里显式接受「分离只在非交互模式成立」；选 2 需要证明管道生命周期与断线恢复可控。
+真实靶机：112 单元 + 69 集成 + 8 条 Web 协议测试全绿（39s + 0.3s）；fmt/clippy 干净。
+覆盖：`read` 收到 `y\n` 后继续、`sleep 30` 被 Ctrl+C 中断且退出码 130、Ctrl+D 结束 `cat`、
+sudo 注入成功且全链路搜不到口令、关闭开关时不注入、IDLE 时输入返回 `bad_input`。
+
+## 已知限制
+
+- 非 TTY 下部分程序行为与真实终端不同（无行缓冲、无回显）；全屏 TUI 仍不支持。
+- FIFO 依赖远端 `mkfifo`；极端只读文件系统上不可用（会在建终端时报错）。
+- SIGINT 只作用于当前命令的进程组；自行 daemon 化的子进程不受影响。

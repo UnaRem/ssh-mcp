@@ -14,7 +14,7 @@
 //! [hosts.devbox]
 //! password = "登录口令"
 //! sudo_password = "提权口令"
-//! allow_sudo_injection = true   # 默认 false，真正的注入在票 16 实现
+//! allow_sudo_injection = true   # 默认 false；打开后 sudo 提示出现时由终端注入该口令
 //! ```
 //!
 //! 键可以是 ssh 别名、`user@host:port` 或裸主机名；匹配时忽略大小写，并把
