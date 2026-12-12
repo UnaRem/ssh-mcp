@@ -402,6 +402,19 @@ impl SshBridge {
             None
         };
         record.policy_rule = policy_rule_of(&payload);
+        record.policy_mode = payload
+            .get("policy")
+            .and_then(|policy| policy.get("mode"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| match self.policy.as_ref() {
+                Ok(policy) => Some(policy.summary().mode.as_str().to_string()),
+                Err(_) => None,
+            });
+        record.timed_out = payload.get("timed_out").and_then(Value::as_bool);
+        record.truncated = payload.get("truncated").and_then(Value::as_bool);
+        record.connection = payload_str(&payload, "connection");
+        record.state = payload_str(&payload, "state");
         record.result_bytes = result_bytes;
         record.duration_ms = duration_ms;
         if call.tool == "transfer" {

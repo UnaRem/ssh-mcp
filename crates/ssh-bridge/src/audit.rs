@@ -119,6 +119,21 @@ pub struct AuditRecord {
     /// 命中的策略规则名（`policy_denied` 时出现）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_rule: Option<String>,
+    /// 生效的策略模式（`blacklist` / `whitelist`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_mode: Option<String>,
+    /// 调用是否超时（命令执行/等待类调用才有）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timed_out: Option<bool>,
+    /// 输出是否被截断。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncated: Option<bool>,
+    /// 连接是新建还是复用（`new` / `reused`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// 调用结束时终端的状态。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// 结构化结果 JSON 的字节数（不含本字段之外追加的审计提示）。
     pub result_bytes: u64,
     pub duration_ms: u64,
@@ -147,6 +162,11 @@ impl AuditRecord {
             ok: false,
             error_code: None,
             policy_rule: None,
+            policy_mode: None,
+            timed_out: None,
+            truncated: None,
+            connection: None,
+            state: None,
             result_bytes: 0,
             duration_ms: 0,
         }

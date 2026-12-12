@@ -3522,10 +3522,45 @@ fn audit_records_one_complete_line_per_exec() {
         line.get("policy_rule").is_none(),
         "成功的调用不应带 policy_rule：{line}"
     );
+    assert_eq!(line["policy_mode"], "blacklist");
+    assert_eq!(line["connection"], "new");
+    assert_eq!(line["state"], "IDLE");
+    assert_eq!(line["timed_out"], false);
+    assert_eq!(line["truncated"], false);
 
     let second = mcp.exec(&host, "echo audit-marker-2", Some(5000));
     assert_ok(&second);
     assert_eq!(audit_lines(&audit).len(), 2, "每次调用都单独占一行");
+}
+
+#[test]
+fn audit_records_timeout_and_terminal_state() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+
+    let timed = mcp.exec(&host, "sleep 3", Some(300));
+    assert_not_error(&timed);
+    assert_eq!(
+        structured(&timed).get("timed_out"),
+        Some(&json!(true)),
+        "sleep 3 应在 300ms 后超时：{timed}"
+    );
+
+    let audit = mcp.audit_path().to_path_buf();
+    let parsed = audit_lines(&audit);
+    let line = parsed.last().expect("超时调用应留下审计行");
+    assert_eq!(line["command"], "sleep 3");
+    assert_eq!(line["timed_out"], true);
+    assert_eq!(line["state"], "RUNNING", "超时后终端应仍是 RUNNING：{line}");
+    assert!(
+        line.get("connection").is_some(),
+        "审计行应带 connection：{line}"
+    );
+    assert_eq!(line["policy_mode"], "blacklist");
 }
 
 #[test]
