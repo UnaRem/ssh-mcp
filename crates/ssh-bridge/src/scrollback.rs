@@ -179,14 +179,28 @@ impl SpillWriter {
     }
 }
 
-/// 落盘文件名：`<host>__<terminal>__<stream>.log`。
+/// 落盘文件名：`<host>__<terminal>__<stream>__<pid>.log`。进程 id 保证
+/// 多个桥进程（每个 agent 一个）不会写同一个文件、把历史混在一起。
 pub fn file_name(host: &str, terminal: &str, stream: &str) -> String {
     format!(
-        "{}__{}__{}.log",
+        "{}__{}__{}__{}.log",
         sanitize_component(host),
         sanitize_component(terminal),
-        sanitize_component(stream)
+        sanitize_component(stream),
+        std::process::id()
     )
+}
+
+/// 同步落盘调用：在多线程运行时里用 `block_in_place` 让出工作线程，
+/// 避免慢磁盘拖住其它任务；单线程运行时与测试里直接写。
+pub fn write_line_blocking(writer: &mut SpillWriter, seq: u64, text: &str) {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| writer.write_line(seq, text));
+        }
+        _ => writer.write_line(seq, text),
+    }
 }
 
 /// 把任意主机/终端文本转成安全的文件名片段。只保留 ASCII 字母数字与 `-`、`_`，
@@ -312,11 +326,15 @@ mod tests {
 
     #[test]
     fn file_name_sanitizes_host_and_terminal() {
+        let pid = std::process::id();
         assert_eq!(
             file_name("bridge@127.0.0.1:2222", "term-1", "stdout"),
-            "bridge_127_0_0_1_2222__term-1__stdout.log"
+            format!("bridge_127_0_0_1_2222__term-1__stdout__{pid}.log")
         );
-        assert_eq!(file_name("", "../etc", "stderr"), "______etc__stderr.log");
+        assert_eq!(
+            file_name("", "../etc", "stderr"),
+            format!("______etc__stderr__{pid}.log")
+        );
     }
 
     #[test]

@@ -1,9 +1,10 @@
 //! 审计日志：每次工具调用追加一行 JSON，只追加、按大小轮转，模型没有写入通道。
 //!
-//! - 位置：默认 `~/.ssh_bridge/audit.jsonl`；配置里 `[audit] path` 可改，
+//! - 位置：默认 `~/.ssh_bridge/audit-<pid>.jsonl`（每个桥进程一份，避免多进程
+//!   共用文件时轮转与追加互相踩）；配置里 `[audit] path` 可改，
 //!   环境变量 `SSH_BRIDGE_AUDIT` 覆盖配置（测试用临时目录，避免污染用户 home）。
 //! - 轮转：写新行之前，如果「现有文件大小 + 本行大小 > max_bytes」（默认 8 MiB，
-//!   配置 `[audit] max_bytes`），先把 `audit.jsonl` 改名为 `audit.jsonl.1`，再写新行。
+//!   配置 `[audit] max_bytes`），先把当前文件改名为 `<path>.1`，再写新行。
 //!   **只保留一份旧文件**：下一次轮转会覆盖上一份 `audit.jsonl.1`，因此可回看的历史
 //!   上限约为两份文件的大小。
 //! - 并发：进程内所有写入由一把互斥锁串行化，且每行只做一次 `write_all`，不会出现
@@ -79,12 +80,13 @@ impl AuditSettings {
     }
 }
 
-/// 审计文件的默认路径：`~/.ssh_bridge/audit.jsonl`。
+/// 审计文件的默认路径：`~/.ssh_bridge/audit-<pid>.jsonl`。每个桥进程一份，
+/// 避免多个 agent 进程共用同一文件时轮转与追加互相踩。
 pub fn default_path() -> PathBuf {
     crate::config::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".ssh_bridge")
-        .join("audit.jsonl")
+        .join(format!("audit-{}.jsonl", std::process::id()))
 }
 
 /// 轮转后的旧文件路径：`<path>.1`。
@@ -395,6 +397,21 @@ mod tests {
         assert!(ts.ends_with('Z'));
         let year: i64 = ts[..4].parse().expect("年份应是数字");
         assert!(year >= 2024, "年份应合理：{ts}");
+    }
+
+    #[test]
+    fn default_path_is_per_process() {
+        let name = default_path()
+            .file_name()
+            .expect("默认审计路径应有文件名")
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with("audit-"), "{name}");
+        assert!(name.ends_with(".jsonl"), "{name}");
+        assert!(
+            name.contains(&std::process::id().to_string()),
+            "默认文件名应带进程 id：{name}"
+        );
     }
 
     #[test]

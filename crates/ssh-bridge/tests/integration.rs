@@ -1308,6 +1308,21 @@ fn timeout_returns_partial_output_and_does_not_claim_termination() {
         !message.contains("已终止") && !message.contains("terminated"),
         "返回体不得声称命令被终止"
     );
+
+    // 终端仍被占用时，错误文案要给出 ctrl-c 这条解法。
+    let blocked = mcp.exec(&target.spec(), "echo late", Some(1000));
+    let blocked_payload = structured(&blocked);
+    let blocked_message = blocked_payload
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        blocked_message.contains("terminal_input") && blocked_message.contains("ctrl-c"),
+        "锁死提示应给出中断方式：{blocked_payload}"
+    );
+    let interrupted = mcp.input(&target.spec(), None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&interrupted);
+    let _ = mcp.wait(&target.spec(), None, "exit", None, None, Some(5000));
 }
 
 #[test]
@@ -1527,14 +1542,14 @@ fn screen_tail_honours_lines_limit() {
 
 /// 找到落盘目录里某个终端的某个流文件，并按 `<seq>\t<text>` 解析成记录。
 fn spill_records(dir: &Path, terminal: &str, stream: &str) -> Vec<(u64, String)> {
-    let suffix = format!("__{terminal}__{stream}.log");
+    let needle = format!("__{terminal}__{stream}__");
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|error| panic!("读取落盘目录 {} 失败：{error}", dir.display()))
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(&suffix))
+                .is_some_and(|name| name.contains(&needle) && name.ends_with(".log"))
         })
         .collect();
     files.sort();
@@ -2335,7 +2350,8 @@ fn builtin_redlines_reject_destructive_commands() {
         ("cat ~/.ssh/id_rsa", "redline:private-key-read"),
         ("echo ok && rm -rf /", "redline:rm-root"),
         ("echo $(rm -rf /)", "redline:rm-root"),
-        ("bash -c 'rm -rf /'", "redline:rm-root"),
+        ("bash -c 'rm -rf /'", "redline:dynamic-exec"),
+        ("eval 'rm -rf /'", "redline:dynamic-exec"),
     ];
     for (command, rule) in cases {
         let result = mcp.exec(&host, command, None);
@@ -2961,6 +2977,64 @@ fn transfer_paths_outside_sandbox_are_policy_denied() {
 }
 
 #[test]
+fn transfer_local_protected_paths_are_denied_in_both_directions() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .expect("测试需要家目录来构造受保护路径");
+    let mut mcp = Mcp::start(&target.password);
+    mcp.initialize();
+    let host = target.spec();
+    let remote_dir = format!("/tmp/ssh-bridge-protect-{}", std::process::id());
+    let created = mcp.exec(&host, &format!("mkdir -p {remote_dir}"), Some(5000));
+    assert_not_error(&created);
+
+    let local_ok = mcp.work_dir.join("plain.txt");
+    std::fs::write(&local_ok, b"plain").expect("写普通文件");
+    let protected_ssh = home.join(".ssh").join("ssh-bridge-protect-probe");
+    let protected_config = home
+        .join(".ssh_bridge")
+        .join("ssh-bridge-protect-probe.toml");
+    let remote_ok = format!("{remote_dir}/plain.txt");
+    let remote_probe = format!("{remote_dir}/probe.txt");
+
+    let result = mcp.transfer(json!({
+        "host": host,
+        "entries": [
+            { "op": "put", "local": local_text(&local_ok), "remote": remote_ok },
+            { "op": "put", "local": local_text(&protected_ssh), "remote": remote_probe },
+            { "op": "get", "local": local_text(&protected_config), "remote": remote_probe },
+        ],
+    }));
+    assert_not_error(&result);
+    let payload = structured(&result);
+    assert_eq!(payload.get("ok"), Some(&json!(false)));
+    let entries = transfer_entries(&result);
+    assert_eq!(entries[0].get("ok"), Some(&json!(true)), "{}", entries[0]);
+    for (index, entry) in entries.iter().enumerate().skip(1) {
+        assert_eq!(
+            entry_code(entry),
+            Some("policy_denied"),
+            "第 {index} 条应被本机保护拒绝：{entry}"
+        );
+        let message = entry
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("受保护路径"),
+            "拒绝原因应点名保护：{message}"
+        );
+    }
+    assert!(!protected_config.exists(), "get 不应在本机创建受保护文件");
+
+    let _ = mcp.exec(&host, &format!("rm -rf {remote_dir}"), Some(5000));
+}
+
+#[test]
 fn transfer_bad_shape_returns_copyable_example() {
     // 形状错误在解析 host、建连之前就返回，不需要靶机。
     let mut mcp = Mcp::start("unused");
@@ -3364,6 +3438,36 @@ fn sudo_prompt_is_answered_silently_when_injection_is_allowed() {
         !audit.contains(&target.password),
         "审计不得出现 sudo 口令：{audit}"
     );
+}
+
+/// 伪造 sudo 提示：命令文本里有 sudo，但后面跟着会读 stdin 的 cat；
+/// 口令不得注入，也不得出现在返回体或屏幕里。
+#[test]
+fn spoofed_sudo_prompt_does_not_receive_the_password() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let host = target.spec();
+    let credentials = sudo_credentials(&host, &target.password, true);
+    let mut mcp = Mcp::start_with_credentials(&target.password, &credentials);
+    mcp.initialize();
+
+    let spoof = mcp.exec(&host, "sudo echo '[sudo] password for x:'; cat", Some(1500));
+    let rendered = serde_json::to_string(&spoof).expect("结果应可序列化");
+    assert!(
+        !rendered.contains(&target.password),
+        "返回体不得出现 sudo 口令：{rendered}"
+    );
+    let screen = mcp.screen(&host, None, None, Some(100));
+    assert!(
+        !screen_text(&screen).contains(&target.password),
+        "屏幕不得出现 sudo 口令：{}",
+        screen_text(&screen)
+    );
+
+    let interrupted = mcp.input(&host, None, json!({ "keys": ["ctrl-c"] }));
+    assert_ok(&interrupted);
+    let _ = mcp.wait(&host, None, "exit", None, None, Some(5000));
 }
 
 /// allow_sudo_injection=false：提示出现也不注入，sudo 一直等口令。

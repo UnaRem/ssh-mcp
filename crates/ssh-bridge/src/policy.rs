@@ -59,7 +59,7 @@
 //! command = "docker"
 //! args_prefix = ["rm"]
 //!
-//! # 审计日志（可选）。默认 ~/.ssh_bridge/audit.jsonl、8 MiB 轮转；
+//! # 审计日志（可选）。默认 ~/.ssh_bridge/audit-<pid>.jsonl、8 MiB 轮转；
 //! # 环境变量 SSH_BRIDGE_AUDIT 覆盖 path（测试用临时目录）。
 //! [audit]
 //! path = "/var/lib/ssh_bridge/audit.jsonl"
@@ -309,22 +309,27 @@ pub(crate) struct ProtectedPath {
 }
 
 impl ProtectedPath {
-    /// 命令里的路径词是否命中该保护项。
-    fn covers(&self, candidate: &str) -> bool {
-        let normalized = normalize_local_path(candidate);
-        if normalized == self.path {
+    /// 命令或传输里的路径词是否命中该保护项。
+    pub(crate) fn covers(&self, candidate: &str) -> bool {
+        let normalized = compare_text(candidate);
+        let path = compare_text(&self.path);
+        if normalized == path {
             return true;
         }
         self.directory
             && normalized
-                .strip_prefix(self.path.as_str())
+                .strip_prefix(path.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
     }
 
-    fn hit(&self) -> RuleHit {
+    pub(crate) fn hit(&self) -> RuleHit {
         let detail = match self.rule {
             "redline:audit-write" => format!(
                 "命中受保护路径：审计日志 {} 只允许桥进程追加，命令里的写操作被拒绝",
+                self.path
+            ),
+            "redline:ssh-key" => format!(
+                "命中受保护路径：SSH 凭据目录 {} 由人维护，传输与写操作被拒绝",
                 self.path
             ),
             _ => format!(
@@ -335,6 +340,16 @@ impl ProtectedPath {
         RuleHit {
             rule: self.rule.to_string(),
             detail,
+        }
+    }
+
+    /// 传输层用的拒绝详情：规则名、命中的路径与面向模型的说明。
+    pub(crate) fn denial(&self, command: &str) -> Denial {
+        let hit = self.hit();
+        Denial {
+            rule: hit.rule,
+            command: command.to_string(),
+            detail: hit.detail,
         }
     }
 }
@@ -521,6 +536,10 @@ impl PolicyConfig {
             true,
             "redline:config-write",
         );
+        // SSH 凭据目录：私钥、config 与 known_hosts 都不允许命令或传输触碰。
+        if let Some(home) = crate::config::home_dir() {
+            push_protected(&mut protected, &home.join(".ssh"), true, "redline:ssh-key");
+        }
         if let Some(path) = config_path {
             push_protected(&mut protected, path, false, "redline:config-write");
             // 只有真正落在 ~/.ssh_bridge 里的配置才把整个目录设为禁区；
@@ -604,13 +623,13 @@ fn default_config_dir() -> PathBuf {
 
 /// 登记一个受保护路径；同时登记 `~/...` 形式，让命令里的家目录缩写也能命中。
 fn push_protected(list: &mut Vec<ProtectedPath>, path: &Path, directory: bool, rule: &'static str) {
-    let text = normalize_local_path(&path.to_string_lossy());
+    let text = normalize_path(&path.to_string_lossy());
     if text.is_empty() {
         return;
     }
     push_unique(list, &text, directory, rule);
     if let Some(home) = crate::config::home_dir() {
-        let home = normalize_local_path(&home.to_string_lossy());
+        let home = normalize_path(&home.to_string_lossy());
         if let Some(rest) = text.strip_prefix(home.as_str())
             && let Some(rest) = rest.strip_prefix('/')
         {
@@ -633,9 +652,10 @@ fn push_unique(list: &mut Vec<ProtectedPath>, path: &str, directory: bool, rule:
     });
 }
 
-/// 规范化本机路径文本：统一 `/` 分隔、消掉 `.`/`..` 与重复分隔符，
+/// 规范化路径文本：统一 `/` 分隔、消掉 `.`/`..` 与重复分隔符，
 /// 保留开头的 `/`、`C:` 盘符与 `~` 前缀。只做词法处理，不访问文件系统。
-fn normalize_local_path(raw: &str) -> String {
+/// 远端 POSIX 路径与 Windows 本机路径共用这一套规则。
+pub(crate) fn normalize_path(raw: &str) -> String {
     let text = raw.trim().replace('\\', "/");
     let bytes = text.as_bytes();
     let (root, rest) = if text.starts_with('/') {
@@ -669,6 +689,19 @@ fn normalize_local_path(raw: &str) -> String {
         format!("{root}{joined}")
     } else {
         format!("{root}/{joined}")
+    }
+}
+
+/// 受保护路径比较用文本：词法规范化；Windows 上再忽略大小写（盘符与路径大小写不敏感）。
+fn compare_text(raw: &str) -> String {
+    let text = normalize_path(raw);
+    #[cfg(windows)]
+    {
+        text.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
     }
 }
 
@@ -1838,10 +1871,18 @@ fn denial(unit: &Unit, rule: &str, detail: impl Into<String>) -> Denial {
 }
 
 fn blacklist_denial(unit: &Unit, policy: &EffectivePolicy) -> Option<Denial> {
+    if let Some((rule, detail)) = dynamic_exec_hit(&unit.argv) {
+        return Some(denial(unit, rule, detail));
+    }
     if let Some(hit) = redline_hit(&unit.argv, &unit.redirects, policy) {
         return Some(denial(unit, &hit.rule, hit.detail));
     }
     let stripped = strip_wrappers(&unit.argv);
+    if stripped.len() != unit.argv.len()
+        && let Some((rule, detail)) = dynamic_exec_hit(stripped)
+    {
+        return Some(denial(unit, rule, detail));
+    }
     if stripped.len() != unit.argv.len()
         && let Some(hit) = redline_hit(stripped, &unit.redirects, policy)
     {
@@ -1855,6 +1896,37 @@ fn blacklist_denial(unit: &Unit, policy: &EffectivePolicy) -> Option<Denial> {
         }
     }
     None
+}
+
+/// 黑名单模式下的动态构造：`eval` 与 `bash -c` / `sh -c` 不展开静态判定，
+/// 直接拒绝；否则红线可以藏在字符串里绕过（`bash -c 'rm -rf /data'`）。
+fn dynamic_exec_hit(argv: &[Word]) -> Option<(&'static str, &'static str)> {
+    let head = argv.first().filter(|word| !word.dynamic)?;
+    let name = base_name(&head.text);
+    if name == "eval" {
+        return Some((
+            "redline:dynamic-exec",
+            "命中红线：eval 动态执行；请把命令直接写明或写成脚本文件",
+        ));
+    }
+    if matches!(name, "bash" | "sh") && has_inline_script_flag(&argv[1..]) {
+        return Some((
+            "redline:dynamic-exec",
+            "命中红线：解释器内联脚本（bash -c / sh -c）；请写成脚本文件再执行",
+        ));
+    }
+    None
+}
+
+/// `bash -c`、`sh -lc` 这类内联脚本标志（短标志里带 `c`）。
+fn has_inline_script_flag(argv: &[Word]) -> bool {
+    argv.iter().any(|word| {
+        !word.dynamic
+            && (word.text == "-c"
+                || (word.text.starts_with('-')
+                    && !word.text.starts_with("--")
+                    && word.text.contains('c')))
+    })
 }
 
 fn whitelist_denial(unit: &Unit, policy: &EffectivePolicy) -> Option<Denial> {
@@ -1990,7 +2062,7 @@ fn assignment_name_len(word: &Word) -> Option<usize> {
     Some(name.len())
 }
 
-struct RuleHit {
+pub(crate) struct RuleHit {
     rule: String,
     detail: String,
 }
@@ -2539,30 +2611,6 @@ fn is_path_like(text: &str) -> bool {
         || text.starts_with('~')
 }
 
-pub(crate) fn normalize_path(raw: &str) -> String {
-    let absolute = raw.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for part in raw.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.last().is_some_and(|last| *last != "..") {
-                    parts.pop();
-                } else if !absolute {
-                    parts.push("..");
-                }
-            }
-            other => parts.push(other),
-        }
-    }
-    let joined = parts.join("/");
-    if absolute {
-        format!("/{joined}")
-    } else {
-        joined
-    }
-}
-
 pub(crate) fn within_sandbox(path: &str, sandbox: &[String]) -> bool {
     sandbox.iter().any(|root| {
         if root == "/" {
@@ -2884,9 +2932,25 @@ args_prefix = ["logs"]
         assert_denied(&config, "env -i rm -rf /", "redline:rm-root");
         assert_denied(&config, "nohup shutdown now", "redline:power");
         assert_denied(&config, "timeout 5 rm -rf /", "redline:rm-root");
-        assert_denied(&config, "bash -c 'rm -rf /'", "redline:rm-root");
-        assert_denied(&config, "sh -lc 'mkfs.ext4 /dev/null'", "redline:mkfs");
-        assert_denied(&config, "eval 'rm -rf /'", "redline:rm-root");
+        assert_denied(&config, "bash -c 'rm -rf /'", "redline:dynamic-exec");
+        assert_denied(
+            &config,
+            "sh -lc 'mkfs.ext4 /dev/null'",
+            "redline:dynamic-exec",
+        );
+        assert_denied(&config, "eval 'rm -rf /'", "redline:dynamic-exec");
+    }
+
+    #[test]
+    fn blacklist_rejects_inline_scripts_and_eval_but_allows_script_files() {
+        let config = blacklist();
+        assert_denied(&config, "bash -c 'ls'", "redline:dynamic-exec");
+        assert_denied(&config, "sh -c 'echo hi'", "redline:dynamic-exec");
+        assert_denied(&config, "env bash -c 'ls'", "redline:dynamic-exec");
+        assert_denied(&config, "sudo bash -c 'ls'", "redline:dynamic-exec");
+        assert_denied(&config, "eval 'ls'", "redline:dynamic-exec");
+        assert_allowed(&config, "bash script.sh");
+        assert_allowed(&config, "sh /tmp/script.sh");
     }
 
     #[test]
@@ -3331,12 +3395,17 @@ command = "ls"
             format!("rm -f {audit}"),
             format!("chmod 777 {audit}"),
             format!("dd of={audit}"),
-            format!("bash -c 'echo x > {audit}'"),
             format!("sudo tee {audit}"),
         ];
         for command in commands {
             assert_denied(&config, &command, "redline:audit-write");
         }
+        // 内联脚本先命中动态构造红线，不再进入参数检查。
+        assert_denied(
+            &config,
+            &format!("bash -c 'echo x > {audit}'"),
+            "redline:dynamic-exec",
+        );
     }
 
     #[test]
@@ -3380,7 +3449,7 @@ command = "ls"
             );
             assert_denied(
                 &config,
-                "echo x >> ~/.ssh_bridge/audit.jsonl",
+                &format!("echo x >> ~/.ssh_bridge/audit-{}.jsonl", std::process::id()),
                 "redline:audit-write",
             );
         }

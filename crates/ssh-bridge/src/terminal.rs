@@ -1457,7 +1457,7 @@ kill -INT -- -\"$g\"",
         }
         if running {
             return Err(ExecError::Tool(ToolError::BadInput(format!(
-                "终端 {} 仍在上一条命令中运行；等它结束、关闭该终端，或用 timeout 包住长命令",
+                "终端 {} 仍在上一条命令中运行；等它结束、关闭该终端，用 timeout 包住长命令，或用 terminal_input keys=[\"ctrl-c\"] 中断它",
                 self.id
             ))));
         }
@@ -1988,7 +1988,10 @@ async fn reader_loop(
                     }
                     // 只有命令原文里真的出现 sudo 才允许注入：命令自己的输出碰巧
                     // 打印出类似提示时，不能把口令喂给它。
-                    let sudo_command = shared.current_command.as_deref().is_some_and(mentions_sudo);
+                    let sudo_command = shared
+                        .current_command
+                        .as_deref()
+                        .is_some_and(sudo_only_command);
                     (!buffered.is_empty(), sudo_command)
                 };
                 for event in buffered.drain(..) {
@@ -2015,7 +2018,10 @@ async fn reader_loop(
                         shared.screen.push_bytes(data.as_ref());
                         shared.touch();
                     }
-                    shared.current_command.as_deref().is_some_and(mentions_sudo)
+                    shared
+                        .current_command
+                        .as_deref()
+                        .is_some_and(sudo_only_command)
                 };
                 scanner.push(data.as_ref());
                 if !sudo_injected && sudo_command && scanner.matches() {
@@ -2081,20 +2087,34 @@ async fn inject_sudo(input: &Mutex<Option<Arc<InputSink>>>, password: Option<&Se
     let _ = tokio::time::timeout(INJECT_TIMEOUT, sink.write(line.as_bytes())).await;
 }
 
-/// 命令里有没有真正的 `sudo` 调用：按命令段切分后只看每段的第一个词，
-/// 因此 `echo 'sudo ...'` 这类“提到但没调用”的命令不会触发口令注入。
-fn mentions_sudo(command: &str) -> bool {
-    command
-        .split([';', '&', '|', '(', ')', '\n'])
-        .any(|segment| {
-            let token = segment
+/// 命令是否只由 sudo 段组成：按 `;`、`&&`、`||`、`|`、单个 `&` 与换行切分后，
+/// 每一段都以 sudo 开头，且没有命令替换。`sudo -k; sudo -S id` 仍会注入；
+/// `sudo echo '[sudo] password for x:'; cat` 因为第二段是 cat 而被拒绝，
+/// 避免口令被其它命令从 stdin 读走。
+fn sudo_only_command(command: &str) -> bool {
+    if command.contains("$(") || command.contains('`') {
+        return false;
+    }
+    // 先把 `2>&1` 这类 fd 重定向里的 `&` 去掉，避免被当成后台分隔符。
+    let chars: Vec<char> = command.chars().collect();
+    let mut cleaned = String::with_capacity(command.len());
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '&' && index > 0 && matches!(chars[index - 1], '>' | '<') {
+            continue;
+        }
+        cleaned.push(*ch);
+    }
+    let segments: Vec<&str> = cleaned
+        .split([';', '&', '|', '\n'])
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    !segments.is_empty()
+        && segments.iter().all(|segment| {
+            segment
                 .split_whitespace()
-                .find(|word| !word.contains('=') && !word.is_empty());
-            match token {
-                // 允许 `/usr/bin/sudo` 这种绝对路径写法。
-                Some(word) => word == "sudo" || word.ends_with("/sudo"),
-                None => false,
-            }
+                .find(|word| !word.contains('=') && !word.is_empty())
+                .is_some_and(|word| word == "sudo" || word.ends_with("/sudo"))
         })
 }
 
@@ -2349,7 +2369,7 @@ impl OutputBuffer {
             let Some(oldest) = self.lines.pop_front() else {
                 break;
             };
-            self.spill.write_line(oldest.seq, &oldest.text);
+            crate::scrollback::write_line_blocking(&mut self.spill, oldest.seq, &oldest.text);
         }
     }
 
@@ -2521,14 +2541,20 @@ mod tests {
     }
 
     #[test]
-    fn sudo_injection_only_targets_commands_that_mention_sudo() {
-        assert!(mentions_sudo("sudo -S id"));
-        assert!(mentions_sudo("sudo -k; sudo -S id"));
-        assert!(mentions_sudo("/usr/bin/sudo -S id"));
-        assert!(!mentions_sudo("echo '[sudo] password for x'"));
-        assert!(!mentions_sudo("printf 'password:'"));
-        assert!(!mentions_sudo("grep -n sudo /var/log/auth.log"));
-        assert!(mentions_sudo("cd /tmp && sudo -S id"));
+    fn sudo_injection_only_targets_sudo_only_commands() {
+        assert!(sudo_only_command("sudo -S id"));
+        assert!(sudo_only_command("sudo -k; sudo -S id"));
+        assert!(sudo_only_command("/usr/bin/sudo -S id"));
+        assert!(sudo_only_command("sudo id 2>&1"));
+        assert!(!sudo_only_command("echo '[sudo] password for x'"));
+        assert!(!sudo_only_command("printf 'password:'"));
+        assert!(!sudo_only_command("grep -n sudo /var/log/auth.log"));
+        assert!(!sudo_only_command("cd /tmp && sudo -S id"));
+        assert!(!sudo_only_command(
+            "sudo echo '[sudo] password for x:'; cat"
+        ));
+        assert!(!sudo_only_command("echo $(sudo id)"));
+        assert!(!sudo_only_command("sudo id; cat"));
     }
 
     fn test_buffer(max_lines: usize) -> OutputBuffer {

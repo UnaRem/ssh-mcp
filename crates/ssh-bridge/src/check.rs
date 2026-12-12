@@ -241,6 +241,13 @@ fn check_policy(report: &mut Report) {
             }
         ),
     );
+    // 默认路径按进程分文件；只有配置里显式指定共享路径时才提示并发丢行风险。
+    if audit_override.is_none() && audit.path != crate::audit::default_path() {
+        report.push_warn(
+            "audit",
+            "审计路径被显式指定；多个桥进程共用同一文件时并发写入可能丢行",
+        );
+    }
 
     let scrollback = policy.scrollback();
     let spill_override = non_empty_env("SSH_BRIDGE_SCROLLBACK_DIR");

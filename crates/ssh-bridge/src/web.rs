@@ -8,7 +8,7 @@
 //! ```toml
 //! [web]
 //! enabled = true      # 默认 true；false 时完全不监听
-//! bind = "127.0.0.1"  # 默认回环地址；可改成隔离网卡地址
+//! bind = "127.0.0.1"  # 默认回环地址；非回环绑定需 SSH_BRIDGE_WEB_ALLOW_REMOTE=1
 //! port = 9527         # 默认 9527
 //! cdp = false         # 默认 false；true 时在同一服务上开 /cdp（JSON-RPC 2.0）
 //! ```
@@ -428,6 +428,37 @@ impl WebServer {
     }
 }
 
+/// 观察页没有鉴权：默认只允许回环地址。显式放行非回环绑定需设置
+/// `SSH_BRIDGE_WEB_ALLOW_REMOTE=1`，启动时会打一条警告。
+pub fn ensure_safe_bind(config: &WebConfig) -> Result<(), String> {
+    if !config.enabled || is_loopback_bind(&config.bind) {
+        return Ok(());
+    }
+    if remote_bind_allowed() {
+        eprintln!(
+            "警告：Web 观察页监听非回环地址 {}，且没有鉴权；同网段可读取终端输出并注入输入",
+            config.bind
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "Web 观察页 bind={} 不是回环地址，且没有鉴权；请改用 127.0.0.1，或设置 SSH_BRIDGE_WEB_ALLOW_REMOTE=1 显式放行",
+        config.bind
+    ))
+}
+
+fn remote_bind_allowed() -> bool {
+    std::env::var("SSH_BRIDGE_WEB_ALLOW_REMOTE").ok().as_deref() == Some("1")
+}
+
+fn is_loopback_bind(bind: &str) -> bool {
+    let trimmed = bind.trim();
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 /// 按配置启动 Web 观察页。`enabled=false` 返回 `Ok(None)` 且不绑定端口。
 ///
 /// 绑定失败（例如端口被占用）返回带 `bind:port` 的可读错误；调用方应把它当作
@@ -436,6 +467,7 @@ pub async fn start(config: &WebConfig, observer: Observer) -> Result<Option<WebS
     if !config.enabled {
         return Ok(None);
     }
+    ensure_safe_bind(config)?;
     let listener = TcpListener::bind((config.bind.as_str(), config.port))
         .await
         .map_err(|error| {
@@ -1040,6 +1072,18 @@ mod tests {
         assert_eq!(config.bind, "127.0.0.1");
         assert_eq!(config.port, 9527);
         assert!(!config.cdp, "CDP 默认关闭");
+    }
+
+    #[test]
+    fn loopback_bind_is_recognized_but_public_bind_is_not() {
+        assert!(is_loopback_bind("127.0.0.1"));
+        assert!(is_loopback_bind("127.0.0.2"));
+        assert!(is_loopback_bind("::1"));
+        assert!(is_loopback_bind("localhost"));
+        assert!(is_loopback_bind(" LocalHost "));
+        assert!(!is_loopback_bind("0.0.0.0"));
+        assert!(!is_loopback_bind("192.168.1.10"));
+        assert!(!is_loopback_bind("example.com"));
     }
 
     #[test]

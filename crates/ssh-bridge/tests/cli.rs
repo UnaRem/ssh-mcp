@@ -4,7 +4,7 @@
 //! `~/.ssh_bridge`，也不会在 home 里留下审计或落盘文件。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -263,6 +263,96 @@ fn check_config_reports_credential_hosts_without_secrets() {
     assert!(
         !stdout.contains("super-secret-value") && !stderr.contains("super-secret-value"),
         "自检输出绝不允许回显口令"
+    );
+}
+
+#[test]
+fn serve_refuses_public_web_bind_without_explicit_opt_in() {
+    let sandbox = Sandbox::new("serve-public-bind");
+    sandbox.write("policy.toml", "[web]\nbind = \"0.0.0.0\"\nport = 0\n");
+    let mut child = sandbox
+        .command()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动桥进程");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("等待桥进程") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("非回环 bind 应立即失败退出，而不是继续等 stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut stderr).expect("读取 stderr");
+    }
+    assert!(!status.success(), "非回环 bind 应让进程失败退出：{stderr}");
+    assert!(
+        stderr.contains("SSH_BRIDGE_WEB_ALLOW_REMOTE"),
+        "错误应说明放行方式：{stderr}"
+    );
+}
+
+#[test]
+fn serve_allows_public_web_bind_when_explicitly_opted_in() {
+    let sandbox = Sandbox::new("serve-public-allowed");
+    sandbox.write("policy.toml", "[web]\nbind = \"0.0.0.0\"\nport = 0\n");
+    let mut child = sandbox
+        .command()
+        .env("SSH_BRIDGE_WEB_ALLOW_REMOTE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("启动桥进程");
+    // stdin 保持打开：MCP 服务不会因为读到 EOF 而退出。
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert!(
+        child.try_wait().expect("查询进程状态").is_none(),
+        "显式放行非回环 bind 后应继续运行"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        use std::io::Read;
+        pipe.read_to_string(&mut stderr).expect("读取 stderr");
+    }
+    assert!(
+        stderr.contains("警告") && stderr.contains("0.0.0.0"),
+        "放行时应输出警告：{stderr}"
+    );
+}
+
+#[test]
+fn check_config_warns_when_audit_path_is_explicitly_shared() {
+    let sandbox = Sandbox::new("check-shared-audit");
+    let shared = sandbox
+        .path("shared-audit.jsonl")
+        .to_string_lossy()
+        .replace('\\', "/");
+    sandbox.write("policy.toml", &format!("[audit]\npath = \"{shared}\"\n"));
+    let mut command = sandbox.command();
+    // 去掉测试沙箱默认的 SSH_BRIDGE_AUDIT，让配置里的 path 真正生效。
+    command.env_remove("SSH_BRIDGE_AUDIT");
+    let output = command
+        .arg("--check-config")
+        .output()
+        .expect("运行 --check-config");
+    let stdout = stdout_of(&output);
+    assert!(output.status.success(), "警告不应导致失败：{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[warn]") && line.contains("审计路径被显式指定")),
+        "显式共享审计路径应提示并发丢行：{stdout}"
     );
 }
 

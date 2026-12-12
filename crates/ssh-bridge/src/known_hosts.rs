@@ -97,6 +97,13 @@ fn recorded_fingerprints(path: &Path, label: &str) -> io::Result<Vec<String>> {
 }
 
 fn append_fingerprint(path: &Path, label: &str, fingerprint: &str) -> io::Result<()> {
+    // 同主机同指纹只记一次：重复连接不产生重复行，文件不会无限增长。
+    if recorded_fingerprints(path, label)?
+        .iter()
+        .any(|existing| existing == fingerprint)
+    {
+        return Ok(());
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -169,5 +176,18 @@ mod tests {
         let verdict = verify_or_record(&path, "h", "SHA256:AAA", HostKeyPolicy::Strict);
         assert_eq!(verdict.expect("校验应成功"), Verdict::Unknown);
         assert!(!path.exists(), "strict 模式不应写入文件");
+    }
+
+    #[test]
+    fn repeated_records_of_same_fingerprint_do_not_duplicate_lines() {
+        let path = temp_file("dedupe");
+        append_fingerprint(&path, "h", "SHA256:AAA").expect("首次写入应成功");
+        append_fingerprint(&path, "h", "SHA256:AAA").expect("重复写入应成功");
+        append_fingerprint(&path, "h", "SHA256:BBB").expect("新指纹应写入");
+        let content = fs::read_to_string(&path).expect("known_hosts 应可读");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "同主机同指纹只应有一行：{lines:?}");
+        assert!(lines.contains(&"h SHA256:AAA"));
+        assert!(lines.contains(&"h SHA256:BBB"));
     }
 }

@@ -68,7 +68,7 @@ command = "rm"
 args_prefix = ["-rf"]
 path_prefixes = ["/data"]
 
-[audit]                        # 默认 ~/.ssh_bridge/audit.jsonl，8 MiB 轮转
+[audit]                        # 默认 ~/.ssh_bridge/audit-<pid>.jsonl，8 MiB 轮转；显式共享路径自行承担并发丢行风险
 max_bytes = 8388608
 
 [scrollback]                   # 每终端每流内存保留行数，溢出落盘
@@ -77,7 +77,7 @@ spill_dir = "~/.ssh_bridge/scrollback"
 
 [web]                          # 观察页与 CDP
 enabled = true
-bind = "127.0.0.1"
+bind = "127.0.0.1"             # 非回环需 SSH_BRIDGE_WEB_ALLOW_REMOTE=1，否则拒绝启动
 port = 9527
 cdp = false
 

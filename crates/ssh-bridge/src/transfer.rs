@@ -332,6 +332,8 @@ struct TransferRules {
     max_total_bytes: u64,
     local_sandbox: Vec<String>,
     remote_sandbox: Vec<String>,
+    /// 本机侧不得读写的路径：桥配置、审计、凭据与 `~/.ssh`。
+    local_protected: Vec<policy::ProtectedPath>,
 }
 
 /// 批量执行：只开一条 SFTP 通道，所有条目顺序复用。
@@ -379,6 +381,7 @@ pub async fn execute(
         max_total_bytes: config.max_total_bytes,
         local_sandbox,
         remote_sandbox,
+        local_protected: effective.protected.clone(),
     };
 
     let (channel, connection) = pool.open_channel(target).await?;
@@ -535,6 +538,18 @@ async fn process_entry(
         }
         Err(message) => return report.fail("invalid_path", message),
     };
+
+    // 本机保护先于沙箱：配置、审计、凭据与 ~/.ssh 两个方向都不允许触碰。
+    if let Some(hit) = rules
+        .local_protected
+        .iter()
+        .find(|entry| entry.covers(&local_text))
+    {
+        let denial = hit.denial(&local_text);
+        report.error_code = Some("policy_denied");
+        report.message = Some(denial.detail);
+        return report;
+    }
 
     if !rules.remote_sandbox.is_empty()
         && !policy::within_sandbox(&remote_path, &rules.remote_sandbox)

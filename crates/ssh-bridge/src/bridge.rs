@@ -216,7 +216,7 @@ impl SshBridge {
         };
         let outcome = self.execute(params).await;
         let notice = self.reset_notice(&host).await;
-        self.finish(call, started, outcome, notice)
+        self.finish(call, started, outcome, notice).await
     }
 
     #[tool(
@@ -237,7 +237,7 @@ impl SshBridge {
         };
         let outcome = self.manage_terminal(params).await;
         let notice = self.reset_notice(&host).await;
-        self.finish(call, started, outcome, notice)
+        self.finish(call, started, outcome, notice).await
     }
 
     #[tool(
@@ -258,7 +258,7 @@ impl SshBridge {
         };
         let outcome = self.read_screen(params).await;
         let notice = self.reset_notice(&host).await;
-        self.finish(call, started, outcome, notice)
+        self.finish(call, started, outcome, notice).await
     }
 
     #[tool(
@@ -282,7 +282,7 @@ impl SshBridge {
             Some(host) => self.reset_notice(host).await,
             None => None,
         };
-        self.finish(call, started, outcome, notice)
+        self.finish(call, started, outcome, notice).await
     }
 
     #[tool(
@@ -303,7 +303,7 @@ impl SshBridge {
         };
         let outcome = self.wait_for(params).await;
         let notice = self.reset_notice(&host).await;
-        self.finish(call, started, outcome, notice)
+        self.finish(call, started, outcome, notice).await
     }
 
     #[tool(
@@ -324,7 +324,7 @@ impl SshBridge {
         };
         let outcome = self.send_input(params).await;
         let notice = self.reset_notice(&host).await;
-        self.finish(call, started, outcome, notice)
+        self.finish(call, started, outcome, notice).await
     }
 }
 
@@ -371,7 +371,7 @@ impl SshBridge {
 
     /// 收尾：把结果/错误体按需附加重置提醒，追加一行审计，再转成 MCP 返回。
     /// 审计写入失败只往结果里加 `audit_warning` 与累计计数，不改变成功/失败。
-    fn finish(
+    async fn finish(
         &self,
         call: AuditCall,
         started: Instant,
@@ -423,10 +423,18 @@ impl SshBridge {
             record.transfer_entries = entries;
         }
 
-        let payload = match self.audit.record(&record) {
-            Ok(()) => payload,
-            Err(error) => with_audit_warning(payload, &error, self.audit.failures()),
-        };
+        // 审计写入是同步文件 IO：放到阻塞线程池，慢磁盘不占住异步工作线程。
+        let audit_for_write = Arc::clone(&self.audit);
+        let payload =
+            match tokio::task::spawn_blocking(move || audit_for_write.record(&record)).await {
+                Ok(Ok(())) => payload,
+                Ok(Err(error)) => with_audit_warning(payload, &error, self.audit.failures()),
+                Err(error) => with_audit_warning(
+                    payload,
+                    &format!("审计写入任务失败：{error}"),
+                    self.audit.failures(),
+                ),
+            };
         if failed {
             Err(CallToolResult::structured_error(payload))
         } else {
@@ -926,6 +934,8 @@ pub async fn serve_stdio(host_key_policy: HostKeyPolicy) -> Result<(), String> {
         Ok(policy) => policy.web().clone(),
         Err(_) => WebConfig::default().with_env()?,
     };
+    // 观察页无鉴权：非回环绑定必须在启动时拒绝（绑定失败仍只警告）。
+    web::ensure_safe_bind(&web_config)?;
     // 观察页是可选能力：端口被别的实例占住（多个 agent 各起一个 MCP 进程是常态）时
     // 只警告、不阻断 MCP——否则后启动的客户端会拿不到任何工具。
     let _web = match web::start(&web_config, bridge.terminals.observer()).await {
