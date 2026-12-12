@@ -37,6 +37,14 @@
 //! command = "systemctl"
 //! args_prefix = ["stop", "nginx"]
 //!
+//! # 受保护路径：命令与参数前缀匹配后，argv 里任一绝对路径落在其下即拒绝。
+//! # 只做词法比较（折叠 `.`/`..`），不解析符号链接，也不跟踪 `cd` 之后的相对路径。
+//! [[redlines]]
+//! name = "no-data-delete"
+//! command = "rm"
+//! args_prefix = ["-rf"]
+//! path_prefixes = ["/data"]
+//!
 //! # 按 host 覆盖；键可以是 ssh 别名、`user@host:port`、`user@host` 或裸主机名，
 //! # `*` 是所有主机的兜底覆盖。没写的字段继承全局。
 //! [hosts.devbox]
@@ -193,6 +201,8 @@ pub struct RedlineRule {
     pub name: String,
     pub command: String,
     pub args_prefix: Vec<String>,
+    /// 受保护路径前缀：argv 里任一绝对路径落在其下即命中；为空表示只看命令与参数前缀。
+    pub path_prefixes: Vec<String>,
 }
 
 /// 一个 host 覆盖块。
@@ -837,6 +847,8 @@ struct RawRedline {
     command: String,
     #[serde(default)]
     args_prefix: Vec<String>,
+    #[serde(default)]
+    path_prefixes: Vec<String>,
 }
 
 fn parse_sandbox(entries: Vec<String>, scope: &str) -> Result<Vec<String>, String> {
@@ -941,10 +953,26 @@ fn parse_redlines(raw: Vec<RawRedline>, scope: &str) -> Result<Vec<RedlineRule>,
                     ));
                 }
             }
+            let mut path_prefixes = Vec::new();
+            for prefix in &rule.path_prefixes {
+                let trimmed = prefix.trim();
+                if trimmed.is_empty() {
+                    return Err(format!(
+                        "{scope} 的 redline {name:?} 的 path_prefixes 里有空路径"
+                    ));
+                }
+                if !trimmed.starts_with('/') {
+                    return Err(format!(
+                        "{scope} 的 redline {name:?} 的 path_prefixes 条目 {prefix:?} 必须是绝对路径"
+                    ));
+                }
+                path_prefixes.push(normalize_path(trimmed));
+            }
             Ok(RedlineRule {
                 name,
                 command,
                 args_prefix: rule.args_prefix,
+                path_prefixes,
             })
         })
         .collect()
@@ -2067,7 +2095,10 @@ fn redline_hit(argv: &[Word], redirects: &[Redirect], policy: &EffectivePolicy) 
         let matches_command = argv.first().is_some_and(|head| {
             !head.dynamic && (head.text == rule.command || base_name(&head.text) == rule.command)
         });
-        if matches_command && prefix_matches(argv, &rule.args_prefix) {
+        if matches_command
+            && prefix_matches(argv, &rule.args_prefix)
+            && path_prefixes_hit(argv, &rule.path_prefixes)
+        {
             return Some(RuleHit {
                 rule: rule.name.clone(),
                 detail: format!("命中配置红线 {}", rule.name),
@@ -2096,6 +2127,19 @@ fn prefix_matches(argv: &[Word], prefix: &[String]) -> bool {
             let word = &argv[index + 1];
             !word.dynamic && word.text == *expected
         })
+}
+
+/// 红线里的受保护路径：argv 中任一绝对路径（词法规范化后）落在前缀下即命中。
+/// 只做词法判定，不解析符号链接，也不跟踪 `cd` 之后的相对路径。
+fn path_prefixes_hit(argv: &[Word], prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return true;
+    }
+    argv.iter().any(|word| {
+        !word.dynamic
+            && word.text.starts_with('/')
+            && within_sandbox(&normalize_path(&word.text), prefixes)
+    })
 }
 
 fn rm_targets_root(args: &[Word]) -> bool {
@@ -2911,6 +2955,60 @@ args_prefix = ["rm"]
         .expect("配置应能解析");
         assert_denied(&config, "docker rm web", "no-docker-rm");
         assert_allowed(&config, "docker ps");
+    }
+
+    #[test]
+    fn redline_path_prefixes_protect_a_directory() {
+        let config = PolicyConfig::parse(
+            r#"
+[[redlines]]
+name = "no-data-delete"
+command = "rm"
+args_prefix = ["-rf"]
+path_prefixes = ["/data"]
+"#,
+        )
+        .expect("配置应能解析");
+
+        assert_denied(&config, "rm -rf /data/strata/models", "no-data-delete");
+        assert_denied(&config, "rm -rf /data", "no-data-delete");
+        // 段级比较：/datax 不在 /data 之下。
+        assert_allowed(&config, "rm -rf /datax");
+        assert_allowed(&config, "rm -rf /tmp/build");
+        // 参数前缀不匹配时不看路径。
+        assert_allowed(&config, "rm -f /data/one-file");
+    }
+
+    #[test]
+    fn redline_path_prefixes_fold_dot_segments() {
+        let config = PolicyConfig::parse(
+            r#"
+[[redlines]]
+name = "no-data-delete"
+command = "rm"
+args_prefix = ["-rf"]
+path_prefixes = ["/data"]
+"#,
+        )
+        .expect("配置应能解析");
+
+        assert_denied(&config, "rm -rf /data/../data/x", "no-data-delete");
+        assert_denied(&config, "rm -rf /tmp/../data/x", "no-data-delete");
+        assert_allowed(&config, "rm -rf /tmp/../tmp/x");
+    }
+
+    #[test]
+    fn redline_path_prefixes_must_be_absolute() {
+        let error = PolicyConfig::parse(
+            r#"
+[[redlines]]
+name = "bad"
+command = "rm"
+path_prefixes = ["data"]
+"#,
+        )
+        .expect_err("相对路径应被拒绝");
+        assert!(error.contains("path_prefixes"), "{error}");
     }
 
     #[test]

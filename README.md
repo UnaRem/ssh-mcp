@@ -62,6 +62,12 @@ name = "no-nginx-stop"
 command = "systemctl"
 args_prefix = ["stop", "nginx"]
 
+[[redlines]]                   # 受保护路径：命令 + 参数前缀匹配后，argv 里的绝对路径落在其下即拒绝
+name = "no-data-delete"
+command = "rm"
+args_prefix = ["-rf"]
+path_prefixes = ["/data"]
+
 [audit]                        # 默认 ~/.ssh_bridge/audit.jsonl，8 MiB 轮转
 max_bytes = 8388608
 

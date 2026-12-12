@@ -2264,6 +2264,56 @@ fn policy_rejection_has_no_side_effect_and_creates_no_terminal() {
 }
 
 #[test]
+fn redline_path_prefixes_block_protected_deletes_without_side_effects() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let config = r#"
+[[redlines]]
+name = "no-data-delete"
+command = "rm"
+args_prefix = ["-rf"]
+path_prefixes = ["/home/bridge/protected"]
+"#;
+    let mut mcp = Mcp::start_with_policy(&target.password, Some(config));
+    mcp.initialize();
+    let host = target.spec();
+    let root = "/home/bridge/protected";
+    let probe = format!("{root}/probe-{}", std::process::id());
+
+    assert_not_error(&mcp.exec(&host, &format!("mkdir -p {probe} && touch {probe}/x"), None));
+
+    let denied = mcp.exec(&host, &format!("rm -rf {probe}"), None);
+    let payload = assert_policy_denied(&denied, "no-data-delete");
+    assert_eq!(
+        payload.get("rule").and_then(Value::as_str),
+        Some("no-data-delete"),
+        "拒绝应带配置里的规则名：{payload}"
+    );
+
+    let alive = mcp.exec(&host, &format!("test -f {probe}/x && echo alive"), None);
+    assert_not_error(&alive);
+    assert_eq!(stdout_of(&alive), "alive\n", "被拒的删除不应发生");
+
+    // 同一命令在受保护前缀之外照常执行。
+    let tmp = format!("/tmp/ssh-bridge-probe-{}", std::process::id());
+    let allowed = mcp.exec(
+        &host,
+        &format!("mkdir -p {tmp} && rm -rf {tmp} && echo gone"),
+        None,
+    );
+    assert_not_error(&allowed);
+    assert_eq!(stdout_of(&allowed), "gone\n");
+
+    // 清理：用不匹配 args_prefix 的 rm 与 rmdir，避免再次被同一条红线挡住。
+    assert_not_error(&mcp.exec(
+        &host,
+        &format!("rm -f {probe}/x; rmdir {probe} {root} 2>/dev/null; true"),
+        None,
+    ));
+}
+
+#[test]
 fn builtin_redlines_reject_destructive_commands() {
     let Some(target) = test_target() else {
         return;
