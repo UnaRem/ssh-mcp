@@ -5,8 +5,14 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `skills/ssh-bridge/SKILL.md` 增加该规则与一个正反例
-- [ ] 同步到 `~/.config/magpie/library/skills/ssh-bridge/SKILL.md`，`magpie library sync` 成功
-- [ ] frontmatter 仍可被 YAML 解析（`name` + `description`）
+- [x] `skills/ssh-bridge/SKILL.md` 增加该规则与一个正反例
+- [x] 同步到 `~/.config/magpie/library/skills/ssh-bridge/SKILL.md`，`magpie library sync` 成功
+- [x] frontmatter 仍可被 YAML 解析（`name` + `description`）
+
+## 验证记录
+
+- 新增小节「主机：先拿清单，别猜」，给出证据（审计里 `host="x"` 与猜错用户的两次失败）。
+- 仓库副本与 magpie library 副本内容一致；`magpie library sync` 输出 `✓ written into …`。
+- PyYAML 解析 frontmatter 通过，`name`/`description` 两个键，规则文本存在。

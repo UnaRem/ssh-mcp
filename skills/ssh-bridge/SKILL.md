@@ -18,6 +18,11 @@ description: "在远端 Linux 上做事时用这套桥：常驻终端、执行�
 | `terminal_input` | 给运行中的命令送输入 | `host`、`terminal?`、`data?`、`keys?`（`ctrl-c`/`ctrl-d`） |
 | `transfer` | 本机↔远端搬文件 | `host`、`entries[]` 或扁平 `op/local/remote` |
 
+## 主机：先拿清单，别猜
+
+不确定有哪些主机、或不确定某台机器用哪个用户时：**先不传 `host` 调一次 `terminal_exec`**，返回里是 `~/.ssh/config` 的别名清单；
+然后写别名（如 `lan`）。不要自己拼 `user@ip` 猜用户名——审计里两次失败都是这么来的（`host="x"`、`user@ip` 猜错用户）。
+
 ## 默认终端：不要每条命令都 cd
 
 `terminal_exec` 省略 `terminal` 就落在该主机的默认终端 `main`，**cwd、export、退出码跨调用保留**。
