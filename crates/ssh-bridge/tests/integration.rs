@@ -2283,17 +2283,20 @@ fn redline_path_prefixes_block_protected_deletes_without_side_effects() {
     let Some(target) = test_target() else {
         return;
     };
-    let config = r#"
+    // 用 /tmp 下的绝对路径：CI 容器里登录用户的 home 是 /config，不一定是 /home/bridge。
+    let root = format!("/tmp/ssh-bridge-protected-{}", std::process::id());
+    let config = format!(
+        r#"
 [[redlines]]
 name = "no-data-delete"
 command = "rm"
 args_prefix = ["-rf"]
-path_prefixes = ["/home/bridge/protected"]
-"#;
-    let mut mcp = Mcp::start_with_policy(&target.password, Some(config));
+path_prefixes = ["{root}"]
+"#
+    );
+    let mut mcp = Mcp::start_with_policy(&target.password, Some(&config));
     mcp.initialize();
     let host = target.spec();
-    let root = "/home/bridge/protected";
     let probe = format!("{root}/probe-{}", std::process::id());
 
     assert_not_error(&mcp.exec(&host, &format!("mkdir -p {probe} && touch {probe}/x"), None));
@@ -3813,6 +3816,15 @@ fn audit_write_failure_is_visible_but_does_not_fail_the_call() {
     let _ = std::fs::remove_file(&blocker);
 }
 
+/// 断线重连用例靠本机 WSL 的 systemd 控制靶机 sshd；Linux CI 的容器靶机没有这套控制面。
+fn require_wsl_control() -> bool {
+    if Command::new("wsl").arg("--version").output().is_ok() {
+        return true;
+    }
+    eprintln!("跳过断线重连用例：需要本机 wsl 控制靶机 sshd");
+    false
+}
+
 /// 在靶机（WSL 里的 systemd 服务）上执行一条 sshd 控制命令。
 /// 断线重连用例必须制造真实的连接中断，所以命令失败直接 panic，不静默跳过。
 fn sshd_control(script: &str) {
@@ -3916,6 +3928,9 @@ fn sshd_restart_reconnects_and_reports_environment_reset_once() {
     let Some(target) = test_target() else {
         return;
     };
+    if !require_wsl_control() {
+        return;
+    }
     let mut mcp = Mcp::start(&target.password);
     mcp.initialize();
     let host = target.spec();
@@ -4043,6 +4058,9 @@ fn reconnect_of_one_host_leaves_another_host_untouched() {
     let Some(target) = test_target() else {
         return;
     };
+    if !require_wsl_control() {
+        return;
+    }
     let _second_sshd = start_second_sshd();
     let mut mcp = Mcp::start(&target.password);
     mcp.initialize();
@@ -4110,6 +4128,9 @@ fn reconnect_failure_reports_connect_failed_and_recovers_after_restart() {
     let Some(target) = test_target() else {
         return;
     };
+    if !require_wsl_control() {
+        return;
+    }
     let mut mcp = Mcp::start(&target.password);
     mcp.initialize();
     let host = target.spec();
