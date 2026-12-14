@@ -86,7 +86,8 @@ max_entry_bytes = 67108864
 remote_sandbox = ["/srv/app"]
 ```
 
-配置写错时**服务拒绝启动**并打印文件与原因（不静默降级）。`--check-config` 可离线校验：
+配置写错时桥仍会启动，但策略加载失败会让执行与传输调用返回 `bad_input` 并带上文件与原因，不退回默认策略；
+启动前用 `--check-config` 校验，有错时非零退出：
 
 ```sh
 ssh-bridge.exe --check-config
@@ -104,6 +105,21 @@ allow_sudo_injection = true    # 默认 false
 优先级：`SSH_BRIDGE_PASSWORD_<HOST>` > `SSH_BRIDGE_PASSWORD` > 本地凭据文件。
 口令只在进程内存里，`Debug`/错误/日志/返回体都不出现。
 
+### host key 与路径覆盖
+
+桥不复用 `~/.ssh/known_hosts`：默认 `tofu`，首次连接即信任并记到 `~/.ssh/ssh_bridge_known_hosts`；
+`--host-key strict` 只接受已记录的指纹。
+
+| 环境变量 | 覆盖 |
+| --- | --- |
+| `SSH_BRIDGE_CONFIG` | 策略文件（默认 `~/.ssh_bridge/config.toml`） |
+| `SSH_BRIDGE_LOCAL_CONFIG` | 凭据文件（默认 `~/.ssh_bridge/config.local.toml`） |
+| `SSH_BRIDGE_AUDIT` | 审计文件（默认 `~/.ssh_bridge/audit-<pid>.jsonl`） |
+| `SSH_BRIDGE_SCROLLBACK_DIR` | 回看落盘目录（默认 `~/.ssh_bridge/scrollback`） |
+| `SSH_BRIDGE_KNOWN_HOSTS` | host key 存储（默认 `~/.ssh/ssh_bridge_known_hosts`） |
+| `SSH_BRIDGE_SSH_CONFIG` | `~/.ssh/config` 路径 |
+| `SSH_BRIDGE_WEB_BIND` / `SSH_BRIDGE_WEB_PORT` | 观察页绑定 |
+
 ## 工具
 
 | 工具 | 用途 | 关键参数 |
@@ -111,11 +127,11 @@ allow_sudo_injection = true    # 默认 false
 | `terminal` | 终端管理 | `host`、`op=create\|list\|close`、`label?`、`terminal?` |
 | `terminal_exec` | 执行命令 | `host`、`command`、`terminal?`、`timeout_ms?`（默认=上限 5000） |
 | `terminal_screen` | 增量读屏 | `host`、`terminal?`、`since_cursor?`、`lines?` |
-| `terminal_wait` | 等服务端条件 | `host`、`kind=pattern\|exit\|idle`、`arg?`、`timeout_ms?`（上限 120s） |
+| `terminal_wait` | 等服务端条件 | `host`、`kind=pattern\|exit\|idle`、`arg?`、`quiet_ms?`、`timeout_ms?`（上限 120s） |
 | `terminal_input` | 注入输入 | `host`、`terminal?`、`data?`、`keys?`（`ctrl-c`/`ctrl-d`） |
 | `transfer` | 搬文件 | `host`、`entries[]` 或扁平 `op/local/remote`、`overwrite?` |
 
-每次返回带状态头 `[terminal | state | pwd | last_exit_code]`；命令失败、超时、截断都是数据，不是工具错误。
+`terminal_exec` / `terminal_screen` / `terminal_wait` / `terminal_input` 的返回都带 `terminal` 与 `state`；`terminal_exec` 另带 `pwd` 与 `last_exit_code`。命令失败、超时、截断都是数据，不是工具错误。
 
 ## 观察与接管
 
@@ -144,7 +160,6 @@ cargo test --workspace
 SSH_BRIDGE_TEST_HOST=127.0.0.1:2222 \
 SSH_BRIDGE_TEST_USER=bridge \
 SSH_BRIDGE_TEST_PASSWORD=… \
-SSH_BRIDGE_PASSWORD=… \
 cargo test --workspace
 ```
 
@@ -155,7 +170,7 @@ cargo test --workspace
 - 无 PTY：全屏 TUI（vi/top/less）行为异常；人类在页面按 Ctrl+C 是写字节而非 SIGINT。
 - 黑名单模式不做路径沙箱；静态分析不能代替隔离。
 - 半死连接靠 keepalive 或命令超时感知，超时表现为 `timed_out` 而不是立即重连。
-- Web/CDP 无鉴权，只应绑定回环或隔离网网卡。
+- Web/CDP 无鉴权：非回环 `bind` 需 `SSH_BRIDGE_WEB_ALLOW_REMOTE=1` 显式放行，且只应放在隔离网卡。
 
 ## 归档
 
