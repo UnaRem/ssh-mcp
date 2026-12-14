@@ -36,6 +36,10 @@ jobs:
       - name: v<version> 已存在就跳过
         id: check
         shell: bash
+        # gh 在 runner 上没有预设凭据：不显式给 GH_TOKEN 时它直接失败，
+        # 于是「查不到」会被误当成「Release 上没有产物」。
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # 版本号唯一来源：cargo metadata 解析 Cargo.toml 的 workspace.package.version
@@ -51,16 +55,28 @@ jobs:
             0)
               # tag 存在不等于发过版：旧流水线可能占用同名 tag 却没有本桥产物。
               # 这种情况必须红，不能绿灯跳过——否则「版本没涨」看起来像发布成功。
+              # 但「查不到」不等于「没有产物」：gh 在 runner 上没预设凭据，
+              # 404 之外 403/429 也会失败，混报会把人引去乱升版本号。
+              # stderr 单独接住，绝不能混进产物计数，否则计数比较会 fail-open。
+              gh_err=$(mktemp)
+              gh_status=0
               assets=$(gh release view "v$ver" --repo "$GITHUB_REPOSITORY" \
                 --json assets \
                 --jq '[.assets[].name | select(startswith("ssh-bridge-") and endswith("-x64.zip"))] | length' \
-                2>/dev/null || echo missing)
-              if [ "$assets" = "0" ] || [ "$assets" = "missing" ]; then
+                2>"$gh_err") || gh_status=$?
+              if [ "$gh_status" -ne 0 ]; then
+                echo "gh 原始报错：$(cat "$gh_err")"
+                echo "::error::查不到 Release v$ver 或查询失败（gh 退出码 $gh_status）：$(head -n1 "$gh_err")。先重跑排除 API 临时故障；若 Release 确实不存在，提升 Cargo.toml 的版本号后重新发布。"
+                rm -f "$gh_err"
+                exit 1
+              fi
+              rm -f "$gh_err"
+              if [ "$assets" = "0" ]; then
                 echo "::error::tag v$ver 已存在，但 Release 上没有 ssh-bridge 产物；提升 Cargo.toml 的版本号后重新发布。"
                 exit 1
               fi
               echo "should_release=false" >> "$GITHUB_OUTPUT"
-              echo "tag v$ver 已存在且已有 ssh-bridge 产物：版本号没变，本次不发版。"
+              echo "tag v$ver 已存在且已有 $assets 个 ssh-bridge 产物：版本号没变，本次不发版。"
               ;;
             2)
               echo "should_release=true" >> "$GITHUB_OUTPUT"
