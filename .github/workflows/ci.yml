@@ -34,16 +34,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          docker run -d --name ssh-bridge-sshd -p 2222:22 \
+          # 镜像里的 sshd 监听 2222；映射到容器 22 会连不上。端口映射错时
+          # docker-proxy 仍会接受 TCP，只看端口连通是假阳性，必须读到 SSH banner。
+          docker run -d --name ssh-bridge-sshd -p 2222:2222 \
             -e PUID=1000 -e PGID=1000 -e TZ=Etc/UTC \
             -e USER_NAME=bridge -e USER_PASSWORD=bridge-test-pass \
             -e PASSWORD_ACCESS=true -e SUDO_ACCESS=true \
             lscr.io/linuxserver/openssh-server:latest
           for _ in $(seq 1 60); do
-            if (exec 3<>/dev/tcp/127.0.0.1/2222) 2>/dev/null; then
-              exec 3>&-
-              exit 0
-            fi
+            banner=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/2222 && IFS= read -r -t 1 line <&3 && printf "%s" "$line"' 2>/dev/null || true)
+            case "$banner" in
+              SSH-*) exit 0 ;;
+            esac
             sleep 1
           done
           echo "sshd 未在 60 秒内就绪" >&2

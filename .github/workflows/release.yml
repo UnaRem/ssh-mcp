@@ -49,8 +49,18 @@ jobs:
           set -e
           case "$status" in
             0)
+              # tag 存在不等于发过版：旧流水线可能占用同名 tag 却没有本桥产物。
+              # 这种情况必须红，不能绿灯跳过——否则「版本没涨」看起来像发布成功。
+              assets=$(gh release view "v$ver" --repo "$GITHUB_REPOSITORY" \
+                --json assets \
+                --jq '[.assets[].name | select(startswith("ssh-bridge-") and endswith("-x64.zip"))] | length' \
+                2>/dev/null || echo missing)
+              if [ "$assets" = "0" ] || [ "$assets" = "missing" ]; then
+                echo "::error::tag v$ver 已存在，但 Release 上没有 ssh-bridge 产物；提升 Cargo.toml 的版本号后重新发布。"
+                exit 1
+              fi
               echo "should_release=false" >> "$GITHUB_OUTPUT"
-              echo "tag v$ver 已存在：版本号没变，本次不发版。"
+              echo "tag v$ver 已存在且已有 ssh-bridge 产物：版本号没变，本次不发版。"
               ;;
             2)
               echo "should_release=true" >> "$GITHUB_OUTPUT"
