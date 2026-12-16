@@ -90,20 +90,6 @@ impl Mcp {
         Self::start_with(password, None, policy_config)
     }
 
-    /// 用自定义 ssh config 内容启动（验证热重载）。
-    fn start_with_ssh_config(password: &str, ssh_config: &str) -> Self {
-        Self::start_full(
-            password,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ssh_config),
-        )
-    }
-
     fn start_with(
         password: &str,
         known_hosts_entry: Option<&str>,
@@ -117,41 +103,22 @@ impl Mcp {
             None,
             None,
             None,
-            None,
         )
     }
 
     /// 用自定义本地凭据文件启动（验证 sudo 注入的开关与口令）。
     fn start_with_credentials(password: &str, credentials: &str) -> Self {
-        Self::start_full(
-            password,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(credentials),
-            None,
-        )
+        Self::start_full(password, None, None, None, None, None, Some(credentials))
     }
 
     /// 用指定 Web 观察页端口启动（`None` 使用系统分配的端口，避免用例互相抢占 9527）。
     fn start_with_web_port(password: &str, web_port: Option<u16>) -> Self {
-        Self::start_full(password, None, None, None, None, web_port, None, None)
+        Self::start_full(password, None, None, None, None, web_port, None)
     }
 
     /// 用自定义审计路径启动（验证写失败不阻断调用）。
     fn start_with_audit(password: &str, audit_path: PathBuf) -> Self {
-        Self::start_full(
-            password,
-            None,
-            None,
-            Some(audit_path),
-            None,
-            None,
-            None,
-            None,
-        )
+        Self::start_full(password, None, None, Some(audit_path), None, None, None)
     }
 
     /// 用自定义策略配置启动，并把回看落盘目录注入临时目录。
@@ -166,7 +133,6 @@ impl Mcp {
             policy_config,
             None,
             Some(spill_dir),
-            None,
             None,
             None,
         )
@@ -189,7 +155,6 @@ impl Mcp {
         spill_dir: Option<PathBuf>,
         web_port: Option<u16>,
         credentials: Option<&str>,
-        ssh_config_content: Option<&str>,
     ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
@@ -203,14 +168,7 @@ impl Mcp {
         if let Some(entry) = known_hosts_entry {
             std::fs::write(&known_hosts, entry).expect("预置 known_hosts");
         }
-        let ssh_config = match ssh_config_content {
-            Some(content) => {
-                let path = work_dir.join("ssh_config");
-                std::fs::write(&path, content).expect("写入 ssh config");
-                path
-            }
-            None => work_dir.join("ssh_config_missing"),
-        };
+        let ssh_config = work_dir.join("ssh_config_missing");
         let policy_config_path = work_dir.join("policy.toml");
         let policy_config_path = match policy_config {
             Some(content) => {
@@ -542,14 +500,17 @@ fn unknown_host_aliases(mcp: &mut Mcp, host: &str) -> Vec<String> {
 
 #[test]
 fn ssh_config_change_is_visible_without_restart() {
-    let mut mcp =
-        Mcp::start_with_ssh_config("unused", "Host alpha\n  HostName 127.0.0.1\n  Port 1\n");
+    let mut mcp = Mcp::start("unused");
     mcp.initialize();
+    assert!(unknown_host_aliases(&mut mcp, "missing").is_empty());
+
+    // 同一个 MCP 进程运行期间：先写入配置，再追加新主机，两次都应立即生效。
+    let path = mcp.ssh_config_path().to_path_buf();
+    std::fs::write(&path, "Host alpha\n  HostName 127.0.0.1\n  Port 1\n").expect("写入 ssh config");
     assert_eq!(unknown_host_aliases(&mut mcp, "missing"), ["alpha"]);
 
-    // 同一个 MCP 进程运行期间把新主机写进同一个 ssh config 路径。
     std::fs::write(
-        mcp.ssh_config_path(),
+        &path,
         "Host alpha\n  HostName 127.0.0.1\n  Port 1\n\nHost beta\n  HostName 127.0.0.1\n  Port 1\n",
     )
     .expect("改写 ssh config");

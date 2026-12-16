@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-bridge"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "futures-util",
