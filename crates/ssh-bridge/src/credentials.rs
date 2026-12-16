@@ -462,6 +462,33 @@ password = "db-password"
     }
 
     #[test]
+    fn store_reloads_after_file_changes() {
+        let path = std::env::temp_dir().join(format!(
+            "ssh-bridge-credentials-store-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::write(&path, "[hosts.box]\npassword = \"one\"\n").expect("写入临时凭据文件");
+        let store = CredentialsStore::new(path.clone());
+        let first = store.current().expect("首次加载应成功");
+        let resolved = first.resolve_with_env(&["box"], |_| None);
+        assert_eq!(resolved.password.as_ref().map(Secret::expose), Some("one"));
+
+        std::fs::write(&path, "[hosts.box]\npassword = \"second-value\"\n")
+            .expect("改写临时凭据文件");
+        let second = store.current().expect("改写后应重新加载成功");
+        let resolved = second.resolve_with_env(&["box"], |_| None);
+        assert_eq!(
+            resolved.password.as_ref().map(Secret::expose),
+            Some("second-value")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn parse_error_mentions_the_file_path() {
         let path = std::env::temp_dir().join(format!(
             "ssh-bridge-credentials-{}-{}.toml",

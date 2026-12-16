@@ -137,7 +137,7 @@ impl Mcp {
 
     /// 用指定 Web 观察页端口启动（`None` 使用系统分配的端口，避免用例互相抢占 9527）。
     fn start_with_web_port(password: &str, web_port: Option<u16>) -> Self {
-        Self::start_full(password, None, None, None, None, web_port, None)
+        Self::start_full(password, None, None, None, None, web_port, None, None)
     }
 
     /// 用自定义审计路径启动（验证写失败不阻断调用）。
@@ -520,6 +520,40 @@ fn structured(result: &Value) -> &Value {
     result
         .get("structuredContent")
         .unwrap_or_else(|| panic!("结果缺少 structuredContent：{result}"))
+}
+
+/// 用未知主机拿到当前可用别名清单；按当前实现，别名只来自 ssh config。
+fn unknown_host_aliases(mcp: &mut Mcp, host: &str) -> Vec<String> {
+    let result = mcp.exec(host, "true", None);
+    let payload = structured(&result);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("unknown_host"),
+        "未知主机必须返回 unknown_host：{payload}"
+    );
+    payload
+        .get("hosts")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("unknown_host 应附带别名清单：{payload}"))
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect()
+}
+
+#[test]
+fn ssh_config_change_is_visible_without_restart() {
+    let mut mcp =
+        Mcp::start_with_ssh_config("unused", "Host alpha\n  HostName 127.0.0.1\n  Port 1\n");
+    mcp.initialize();
+    assert_eq!(unknown_host_aliases(&mut mcp, "missing"), ["alpha"]);
+
+    // 同一个 MCP 进程运行期间把新主机写进同一个 ssh config 路径。
+    std::fs::write(
+        mcp.ssh_config_path(),
+        "Host alpha\n  HostName 127.0.0.1\n  Port 1\n\nHost beta\n  HostName 127.0.0.1\n  Port 1\n",
+    )
+    .expect("改写 ssh config");
+    assert_eq!(unknown_host_aliases(&mut mcp, "missing"), ["alpha", "beta"]);
 }
 
 fn assert_not_error(result: &Value) {
