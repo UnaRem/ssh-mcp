@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::audit::{AuditLog, AuditRecord, TransferAuditEntry};
-use crate::config::{SshConfig, default_config_path};
+use crate::config::{SshConfigStore, default_config_path};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, default_path};
 use crate::policy::{self, Decision, PolicyConfig, PolicyMode};
@@ -180,7 +180,8 @@ struct SshBridge {
     terminals: TerminalPool,
     /// 与终端池共享同一个连接池；`transfer` 在池化连接上另开一条 SFTP 通道。
     ssh: SshPool,
-    config: Arc<SshConfig>,
+    /// `~/.ssh/config` 带变更检测：文件改了，下一次解析自动重读，不需要重启。
+    config: Arc<SshConfigStore>,
     /// 策略配置在启动时加载一次；加载失败会保存错误，让每次 `terminal_exec`
     /// 返回 `bad_input`，而不是悄悄退回默认策略。
     policy: Arc<Result<PolicyConfig, String>>,
@@ -330,17 +331,7 @@ impl SshBridge {
 
 impl SshBridge {
     fn new(host_key_policy: HostKeyPolicy) -> Self {
-        let config_path = default_config_path();
-        let config = match SshConfig::load(&config_path) {
-            Ok(config) => config,
-            Err(error) => {
-                eprintln!(
-                    "无法读取 SSH 配置 {}：{error}；按空配置继续",
-                    config_path.display()
-                );
-                SshConfig::default()
-            }
-        };
+        let config = SshConfigStore::new(default_config_path());
         let policy_path = policy::default_config_path();
         let policy = match PolicyConfig::load(&policy_path) {
             Ok(policy) => Ok(policy),

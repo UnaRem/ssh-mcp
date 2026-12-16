@@ -7,6 +7,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 const DEFAULT_PORT: u16 = 22;
 
@@ -270,6 +272,89 @@ impl SshConfig {
             identity_files,
             alias: spec.to_string(),
         })
+    }
+}
+
+/// 文件指纹：用于判断配置是否变化（修改时间 + 文件长度）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+/// 取文件指纹；文件不存在或无法读取元数据时返回 `None`。
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|meta| FileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+    })
+}
+
+struct CachedSshConfig {
+    stamp: Option<FileStamp>,
+    config: Arc<SshConfig>,
+}
+
+/// 带变更检测的 `SshConfig`：每次解析目标前比对文件指纹，文件变了才重读。
+///
+/// 重读失败保留上一份并往 stderr 打一行警告；文件被删除按空配置处理。
+pub struct SshConfigStore {
+    path: PathBuf,
+    cached: Mutex<CachedSshConfig>,
+}
+
+impl SshConfigStore {
+    /// 启动时加载一次；读取失败按空配置继续并打一行警告。
+    pub fn new(path: PathBuf) -> Self {
+        let stamp = file_stamp(&path);
+        let config = match SshConfig::load(&path) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!(
+                    "无法读取 SSH 配置 {}：{error}；按空配置继续",
+                    path.display()
+                );
+                SshConfig::default()
+            }
+        };
+        Self {
+            path,
+            cached: Mutex::new(CachedSshConfig {
+                stamp,
+                config: Arc::new(config),
+            }),
+        }
+    }
+
+    fn current(&self) -> Arc<SshConfig> {
+        let stamp = file_stamp(&self.path);
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cached.stamp == stamp {
+            return Arc::clone(&cached.config);
+        }
+        match SshConfig::load(&self.path) {
+            Ok(config) => {
+                cached.stamp = stamp;
+                cached.config = Arc::new(config);
+            }
+            Err(error) => {
+                eprintln!(
+                    "重新读取 SSH 配置 {} 失败：{error}；继续使用上一份",
+                    self.path.display()
+                );
+                // 记下新指纹，避免文件持续不可读时每次调用都重读并刷屏。
+                cached.stamp = stamp;
+            }
+        }
+        Arc::clone(&cached.config)
+    }
+
+    /// 解析目标；配置文件改过时自动重载。
+    pub fn resolve(&self, spec: &str) -> Result<Target, ResolveError> {
+        self.current().resolve(spec)
     }
 }
 

@@ -20,7 +20,7 @@ use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_s
 use tokio::sync::Mutex;
 
 use crate::config::Target;
-use crate::credentials::{CredentialsFile, SudoCredentials};
+use crate::credentials::{CredentialsStore, SudoCredentials};
 use crate::error::ToolError;
 use crate::known_hosts::{HostKeyPolicy, Verdict, host_label, verify_or_record};
 
@@ -180,21 +180,17 @@ pub struct SshPool {
     slots: Arc<Mutex<HashMap<String, Arc<ConnectionSlot>>>>,
     known_hosts_path: PathBuf,
     host_key_policy: HostKeyPolicy,
-    /// 本地凭据在启动时读取一次；读取失败保存错误，等真正需要口令时再报
-    /// `bad_input`（公钥认证可用的连接不受影响）。
-    credentials: Arc<Result<CredentialsFile, String>>,
+    /// 本地凭据带变更检测，每次取用时比对文件指纹；读取/解析错误在真正需要口令时
+    /// 以 `bad_input` 暴露（公钥认证可用的连接不受影响）。
+    credentials: Arc<CredentialsStore>,
 }
 
 impl SshPool {
     pub fn new(host_key_policy: HostKeyPolicy, known_hosts_path: PathBuf) -> Self {
-        let credentials_path = crate::credentials::default_path();
-        let credentials = match CredentialsFile::load(&credentials_path) {
-            Ok(file) => Ok(file),
-            Err(message) => {
-                eprintln!("{message}；需要密码认证时将返回 bad_input");
-                Err(message)
-            }
-        };
+        let credentials = CredentialsStore::new(crate::credentials::default_path());
+        if let Err(message) = credentials.current() {
+            eprintln!("{message}；需要密码认证时将返回 bad_input");
+        }
         Self {
             slots: Arc::new(Mutex::new(HashMap::new())),
             known_hosts_path,
@@ -207,8 +203,7 @@ impl SshPool {
     pub fn sudo_credentials(&self, target: &Target) -> Result<SudoCredentials, ToolError> {
         let credentials = self
             .credentials
-            .as_ref()
-            .as_ref()
+            .current()
             .map_err(|message| ToolError::BadInput(format!("{message}；无法读取提权凭据")))?;
         let candidates = target.credential_candidates();
         let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();
@@ -540,11 +535,10 @@ impl SshPool {
             }
         }
 
-        // 本地凭据在启动时读好；只有真要走密码认证时才把解析错误暴露给调用方。
+        // 只有真要走密码认证时才把凭据读取/解析错误暴露给调用方。
         let credentials = self
             .credentials
-            .as_ref()
-            .as_ref()
+            .current()
             .map_err(|message| ToolError::BadInput(format!("{message}；无法进行密码认证")))?;
         let candidates = target.credential_candidates();
         let candidates: Vec<&str> = candidates.iter().map(String::as_str).collect();

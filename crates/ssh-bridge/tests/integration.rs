@@ -69,6 +69,8 @@ struct Mcp {
     work_dir: PathBuf,
     /// 子进程的审计文件位置（经 SSH_BRIDGE_AUDIT 注入临时目录，不污染 home）。
     audit_path: PathBuf,
+    /// 子进程读取的 ssh config 路径（经 SSH_BRIDGE_SSH_CONFIG 注入临时目录）。
+    ssh_config_path: PathBuf,
     /// 靶机连接串行槽，随 MCP 进程一起释放。
     _network: MutexGuard<'static, ()>,
 }
@@ -88,6 +90,20 @@ impl Mcp {
         Self::start_with(password, None, policy_config)
     }
 
+    /// 用自定义 ssh config 内容启动（验证热重载）。
+    fn start_with_ssh_config(password: &str, ssh_config: &str) -> Self {
+        Self::start_full(
+            password,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(ssh_config),
+        )
+    }
+
     fn start_with(
         password: &str,
         known_hosts_entry: Option<&str>,
@@ -101,12 +117,22 @@ impl Mcp {
             None,
             None,
             None,
+            None,
         )
     }
 
     /// 用自定义本地凭据文件启动（验证 sudo 注入的开关与口令）。
     fn start_with_credentials(password: &str, credentials: &str) -> Self {
-        Self::start_full(password, None, None, None, None, None, Some(credentials))
+        Self::start_full(
+            password,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(credentials),
+            None,
+        )
     }
 
     /// 用指定 Web 观察页端口启动（`None` 使用系统分配的端口，避免用例互相抢占 9527）。
@@ -116,7 +142,16 @@ impl Mcp {
 
     /// 用自定义审计路径启动（验证写失败不阻断调用）。
     fn start_with_audit(password: &str, audit_path: PathBuf) -> Self {
-        Self::start_full(password, None, None, Some(audit_path), None, None, None)
+        Self::start_full(
+            password,
+            None,
+            None,
+            Some(audit_path),
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     /// 用自定义策略配置启动，并把回看落盘目录注入临时目录。
@@ -133,12 +168,17 @@ impl Mcp {
             Some(spill_dir),
             None,
             None,
+            None,
         )
     }
 
     /// 审计文件固定落在工作目录里，避免用例写到用户 home。
     fn audit_path(&self) -> &std::path::Path {
         &self.audit_path
+    }
+
+    fn ssh_config_path(&self) -> &std::path::Path {
+        &self.ssh_config_path
     }
 
     fn start_full(
@@ -149,6 +189,7 @@ impl Mcp {
         spill_dir: Option<PathBuf>,
         web_port: Option<u16>,
         credentials: Option<&str>,
+        ssh_config_content: Option<&str>,
     ) -> Self {
         let network = network_slot();
         let work_dir = std::env::temp_dir().join(format!(
@@ -162,7 +203,14 @@ impl Mcp {
         if let Some(entry) = known_hosts_entry {
             std::fs::write(&known_hosts, entry).expect("预置 known_hosts");
         }
-        let ssh_config = work_dir.join("ssh_config_missing");
+        let ssh_config = match ssh_config_content {
+            Some(content) => {
+                let path = work_dir.join("ssh_config");
+                std::fs::write(&path, content).expect("写入 ssh config");
+                path
+            }
+            None => work_dir.join("ssh_config_missing"),
+        };
         let policy_config_path = work_dir.join("policy.toml");
         let policy_config_path = match policy_config {
             Some(content) => {
@@ -228,6 +276,7 @@ impl Mcp {
             pending: HashMap::new(),
             work_dir,
             audit_path,
+            ssh_config_path: ssh_config,
             _network: network,
         }
     }

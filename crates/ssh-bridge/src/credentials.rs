@@ -32,9 +32,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::config::{FileStamp, file_stamp};
 
 /// 全局口令环境变量。
 pub const PASSWORD_ENV: &str = "SSH_BRIDGE_PASSWORD";
@@ -299,6 +302,45 @@ impl CredentialsFile {
             },
             None => SudoCredentials::default(),
         }
+    }
+}
+
+struct CachedCredentials {
+    stamp: Option<FileStamp>,
+    file: Result<Arc<CredentialsFile>, String>,
+}
+
+/// 带变更检测的本地凭据：每次取用前比对文件指纹，文件变了才重读。
+///
+/// 重读解析失败时缓存该错误，等真正需要口令时以 `bad_input` 暴露。
+pub struct CredentialsStore {
+    path: PathBuf,
+    cached: Mutex<CachedCredentials>,
+}
+
+impl CredentialsStore {
+    /// 启动时加载一次；加载错误先缓存，等真正需要口令时再报。
+    pub fn new(path: PathBuf) -> Self {
+        let stamp = file_stamp(&path);
+        let file = CredentialsFile::load(&path).map(Arc::new);
+        Self {
+            path,
+            cached: Mutex::new(CachedCredentials { stamp, file }),
+        }
+    }
+
+    /// 取当前凭据快照；文件改过后自动重读。
+    pub fn current(&self) -> Result<Arc<CredentialsFile>, String> {
+        let stamp = file_stamp(&self.path);
+        let mut cached = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cached.stamp != stamp {
+            cached.file = CredentialsFile::load(&self.path).map(Arc::new);
+            cached.stamp = stamp;
+        }
+        cached.file.clone()
     }
 }
 
