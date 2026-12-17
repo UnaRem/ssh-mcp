@@ -328,7 +328,6 @@ struct PoolInner {
 }
 
 struct HostTerminals {
-    target: Target,
     state: Mutex<HostState>,
 }
 
@@ -373,17 +372,17 @@ impl TerminalPool {
         timeout: std::time::Duration,
     ) -> Result<ExecOutcome, ToolError> {
         let host = self.host(target).await;
-        self.ensure_healthy(&host).await?;
-        let (handle, created_via) = self.acquire(&host, terminal).await?;
+        self.ensure_healthy(&host, target).await?;
+        let (handle, created_via) = self.acquire(&host, target, terminal).await?;
 
         match handle.execute(command, timeout).await {
             Ok(outcome) => Ok(with_connection(outcome, created_via)),
             Err(ExecError::Tool(error)) => Err(error),
             // 命令还没发出去：重连后在新终端上安全重放一次。
             Err(ExecError::NotSent(error)) => {
-                self.recover(&host, error.to_string(), handle.epoch())
+                self.recover(&host, target, error.to_string(), handle.epoch())
                     .await?;
-                let (rebuilt, created_via) = self.acquire(&host, terminal).await?;
+                let (rebuilt, created_via) = self.acquire(&host, target, terminal).await?;
                 rebuilt
                     .execute(command, timeout)
                     .await
@@ -392,7 +391,7 @@ impl TerminalPool {
             }
             // 命令已经发出：只重连、不重放，否则可能重复副作用。
             Err(ExecError::InFlight(error)) => {
-                self.recover(&host, error.to_string(), handle.epoch())
+                self.recover(&host, target, error.to_string(), handle.epoch())
                     .await?;
                 Err(error)
             }
@@ -408,8 +407,8 @@ impl TerminalPool {
         request: WaitRequest,
     ) -> Result<WaitResult, ToolError> {
         let host = self.host(target).await;
-        self.ensure_healthy(&host).await?;
-        let (terminal, _) = self.acquire(&host, terminal).await?;
+        self.ensure_healthy(&host, target).await?;
+        let (terminal, _) = self.acquire(&host, target, terminal).await?;
         terminal.wait(request).await
     }
 
@@ -477,17 +476,16 @@ impl TerminalPool {
 
     /// 连接层已断开时先恢复该主机：作废旧一代终端并在预算内重连；
     /// 从未建连或连接仍健康时什么也不做。
-    async fn ensure_healthy(&self, host: &Arc<HostTerminals>) -> Result<(), ToolError> {
-        if !self.inner.ssh.connection_lost(&host.target).await {
+    async fn ensure_healthy(
+        &self,
+        host: &Arc<HostTerminals>,
+        target: &Target,
+    ) -> Result<(), ToolError> {
+        if !self.inner.ssh.connection_lost(target).await {
             return Ok(());
         }
-        let epoch = self
-            .inner
-            .ssh
-            .current_epoch(&host.target)
-            .await
-            .unwrap_or(0);
-        self.recover(host, "SSH 连接已断开".to_string(), epoch)
+        let epoch = self.inner.ssh.current_epoch(target).await.unwrap_or(0);
+        self.recover(host, target, "SSH 连接已断开".to_string(), epoch)
             .await
     }
 
@@ -496,14 +494,12 @@ impl TerminalPool {
     async fn recover(
         &self,
         host: &Arc<HostTerminals>,
+        target: &Target,
         reason: String,
         epoch: u64,
     ) -> Result<(), ToolError> {
-        self.inner
-            .ssh
-            .mark_broken(&host.target, reason, epoch)
-            .await;
-        let connection = self.inner.ssh.ensure_connected(&host.target).await?;
+        self.inner.ssh.mark_broken(target, reason, epoch).await;
+        let connection = self.inner.ssh.ensure_connected(target).await?;
         let current = connection.epoch();
         let stale: Vec<Arc<Terminal>> = {
             let mut state = host.state.lock().await;
@@ -527,6 +523,7 @@ impl TerminalPool {
     async fn acquire(
         &self,
         host: &Arc<HostTerminals>,
+        target: &Target,
         terminal: Option<&str>,
     ) -> Result<(Arc<Terminal>, Option<ConnectionKind>), ToolError> {
         let mut state = host.state.lock().await;
@@ -536,7 +533,7 @@ impl TerminalPool {
         }
         if id != DEFAULT_TERMINAL {
             return Err(ToolError::UnknownTerminal {
-                host: host.target.key(),
+                host: target.key(),
                 terminal: id.to_string(),
                 terminals: state.infos().iter().map(TerminalInfo::to_json).collect(),
             });
@@ -544,7 +541,7 @@ impl TerminalPool {
         let spawned = Terminal::spawn(
             DEFAULT_TERMINAL.to_string(),
             None,
-            host.target.clone(),
+            target.clone(),
             &self.inner.ssh,
             &self.inner.scrollback,
             &self.inner.observer,
@@ -566,7 +563,7 @@ impl TerminalPool {
     ) -> Result<TerminalInfo, ToolError> {
         let label = normalize_label(label)?;
         let host = self.host(target).await;
-        self.ensure_healthy(&host).await?;
+        self.ensure_healthy(&host, target).await?;
         let mut state = host.state.lock().await;
         let id = match terminal {
             Some(raw) => {
@@ -593,7 +590,7 @@ impl TerminalPool {
         let terminal = Terminal::spawn(
             id.clone(),
             label,
-            host.target.clone(),
+            target.clone(),
             &self.inner.ssh,
             &self.inner.scrollback,
             &self.inner.observer,
@@ -607,7 +604,7 @@ impl TerminalPool {
     /// 列出该主机上的活动终端。
     pub async fn list(&self, target: &Target) -> Result<HostListing, ToolError> {
         let host = self.host(target).await;
-        self.ensure_healthy(&host).await?;
+        self.ensure_healthy(&host, target).await?;
         let state = host.state.lock().await;
         Ok(HostListing {
             host: target.key(),
@@ -626,7 +623,7 @@ impl TerminalPool {
         lines: usize,
     ) -> Result<ScreenReading, ToolError> {
         let host = self.host(target).await;
-        self.ensure_healthy(&host).await?;
+        self.ensure_healthy(&host, target).await?;
         let state = host.state.lock().await;
         let id = terminal.unwrap_or(DEFAULT_TERMINAL);
         match state.terminals.get(id) {
@@ -653,7 +650,7 @@ impl TerminalPool {
     /// 关闭一个派生终端。默认终端不可关闭。
     pub async fn close(&self, target: &Target, id: &str) -> Result<(), ToolError> {
         let host = self.host(target).await;
-        self.ensure_healthy(&host).await?;
+        self.ensure_healthy(&host, target).await?;
         let terminal = {
             let mut state = host.state.lock().await;
             if id == DEFAULT_TERMINAL {
@@ -683,7 +680,6 @@ impl TerminalPool {
             return host.clone();
         }
         let host = Arc::new(HostTerminals {
-            target: target.clone(),
             state: Mutex::new(HostState {
                 terminals: BTreeMap::new(),
                 next_index: 2,

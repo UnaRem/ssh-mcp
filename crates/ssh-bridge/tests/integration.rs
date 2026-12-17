@@ -517,6 +517,41 @@ fn ssh_config_change_is_visible_without_restart() {
     assert_eq!(unknown_host_aliases(&mut mcp, "missing"), ["alpha", "beta"]);
 }
 
+/// 同一连接键换别名调用时，凭据必须按本次调用的别名解析，不能沿用第一次调用的 Target。
+#[test]
+fn alias_call_after_different_spec_uses_its_own_credentials() {
+    let Some(target) = test_target() else {
+        return;
+    };
+    let alias = "omp_cred_probe";
+    let credentials = format!("[hosts.{alias}]\npassword = \"{}\"\n", target.password);
+    // 全局口令留空，逼密码认证只走本地凭据文件里的别名条目。
+    let mut mcp = Mcp::start_with_credentials("", &credentials);
+    mcp.initialize();
+    std::fs::write(
+        mcp.ssh_config_path(),
+        format!(
+            "Host {alias}\n  HostName {}\n  User {}\n  Port 22\n",
+            target.host, target.user
+        ),
+    )
+    .expect("写入 ssh config");
+
+    // 先用 user@host 调用同一目标：按连接键建立主机条目，但找不到该写法的口令而失败。
+    let failed = mcp.exec(&target.spec(), "echo POISON", Some(5000));
+    let payload = structured(&failed);
+    assert_eq!(
+        payload.get("code").and_then(Value::as_str),
+        Some("auth_failed"),
+        "首次 user@host 调用应因缺少口令失败：{payload}"
+    );
+
+    // 再按别名调用：必须按本次别名取到口令并成功，而不是复用上一次缓存的 Target。
+    let ok = mcp.exec(alias, "echo ALIAS_OK", Some(5000));
+    assert_ok(&ok);
+    assert_eq!(stdout_of(&ok), "ALIAS_OK\n");
+}
+
 fn assert_not_error(result: &Value) {
     let is_error = result
         .get("isError")
