@@ -1,0 +1,1058 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ssh-bridge 观察页</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
+         background: #111318; color: #d7dae0; height: 100vh; display: flex; flex-direction: column; }
+  header { padding: 8px 12px; border-bottom: 1px solid #2a2e37; display: flex; gap: 12px;
+           align-items: center; font-family: system-ui, sans-serif; flex-wrap: wrap; }
+  header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+  #status { color: #8d93a1; font-size: 12px; }
+  #status.online { color: #57c98a; }
+  #hint { color: #8d93a1; font-size: 12px; }
+  header .spacer { flex: 1; }
+  .tool { background: #181b22; color: #aeb4c0; border: 1px solid #2a2e37; border-radius: 4px;
+          padding: 3px 8px; cursor: pointer; font: 12px system-ui, sans-serif; }
+  .tool:hover { color: #fff; border-color: #3a4150; }
+  #findbar { display: flex; gap: 6px; align-items: center; padding: 6px 12px; border-bottom: 1px solid #2a2e37;
+             background: #14171d; font-family: system-ui, sans-serif; }
+  #find-input { flex: 1; min-width: 0; background: #0d0f13; border: 1px solid #2e333d; color: #d7dae0;
+                padding: 4px 8px; border-radius: 4px; font: 12px system-ui, sans-serif; }
+  #find-count { color: #8d93a1; font-size: 12px; min-width: 48px; text-align: right; white-space: nowrap; }
+  #find-count.empty { color: #f85149; }
+  #findbar .tool { padding: 2px 7px; }
+  #tabs { display: flex; gap: 2px; padding: 6px 8px 0; overflow-x: auto; flex-wrap: wrap;
+          border-bottom: 1px solid #2a2e37; flex: 0 0 auto; }
+  .tab { padding: 5px 10px; border: 1px solid #2a2e37; border-bottom: none; border-radius: 5px 5px 0 0;
+         background: #181b22; color: #aeb4c0; cursor: pointer; white-space: nowrap; }
+  .tab.active { background: #222733; color: #fff; }
+  .tab .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+              background: #57c98a; margin-right: 6px; vertical-align: 1px; }
+  .tab.running .dot { background: #e3b341; }
+  .tabwrap { display: inline-flex; align-items: stretch; }
+  .tabwrap .tab { border-radius: 5px 0 0 0; }
+  .tabwrap .lock { padding: 5px 8px; border: 1px solid #2a2e37; border-bottom: none; border-left: none;
+                   border-radius: 0 5px 0 0; background: #181b22; color: #8d93a1;
+                   cursor: pointer; font-size: 11px; white-space: nowrap; }
+  .tabwrap .lock:hover { color: #d7dae0; }
+  .tabwrap.locked .tab { color: #ffb86b; border-color: #6b4a1f; }
+  .tabwrap.locked .lock { color: #111318; background: #ffb86b; border-color: #6b4a1f; }
+  .tabwrap.locked .dot { background: #ffb86b; }
+  #empty { padding: 20px; color: #8d93a1; font-family: system-ui, sans-serif; }
+  main { position: relative; flex: 1; min-height: 0; }
+  #screen { position: relative; overflow: auto; height: 100%; padding: 0 14px 48px 10px; }
+  .block:first-child { margin-top: 8px; }
+  .line { white-space: pre-wrap; overflow-wrap: anywhere; border-left: 3px solid transparent;
+          padding-left: 6px; min-height: 1.45em; }
+  .line.stderr { border-left-color: #f0883e; background: rgba(240, 136, 62, 0.08); }
+  .line a.link { color: inherit; text-decoration: underline dotted; cursor: pointer; }
+  .line a.link:hover { text-decoration: underline solid; }
+  .block { margin: 0 0 6px; }
+  .block-head { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: baseline;
+                gap: 2px 10px; padding: 4px 8px; margin: 0 0 2px; background: #181b22; border: 1px solid #2a2e37;
+                border-left: 3px solid #4c566a; border-radius: 4px; cursor: pointer; }
+  .block-head:hover { border-color: #3a4150; }
+  .block-head.ok { border-left-color: #57c98a; }
+  .block-head.failed { border-left-color: #f85149; }
+  .block-head.running { border-left-color: #e3b341; }
+  .block-head.incomplete { border-left-color: #8d93a1; }
+  .block-head.fallback { cursor: default; }
+  .badge { font-family: system-ui, sans-serif; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .block-head.ok .badge { color: #57c98a; }
+  .block-head.failed .badge { color: #f85149; }
+  .block-head.running .badge { color: #e3b341; }
+  .block-head.incomplete .badge { color: #aeb4c0; }
+  .block-head.fallback .badge { color: #8d93a1; }
+  .cmd { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #e6e9ef; }
+  .cmd .prompt { color: #8d93a1; margin-right: 4px; }
+  .meta { color: #8d93a1; font-size: 11px; max-width: 240px; overflow: hidden; text-overflow: ellipsis;
+          white-space: nowrap; }
+  .block-lines { padding-left: 3px; }
+  #overview { position: absolute; top: 4px; right: 2px; bottom: 44px; width: 10px; z-index: 3; pointer-events: none; }
+  .omark { position: absolute; right: 0; width: 8px; height: 3px; padding: 0; border: 0; border-radius: 1px;
+           background: #4c566a; cursor: pointer; pointer-events: auto; opacity: 0.85; }
+  .omark.ok { background: #57c98a; }
+  .omark.failed { background: #f85149; }
+  .omark.running { background: #e3b341; }
+  .omark.incomplete { background: #8d93a1; }
+  #follow { position: absolute; right: 20px; bottom: 12px; z-index: 4; padding: 4px 10px; border-radius: 14px;
+            border: 1px solid #3a4150; background: #222733; color: #d7dae0; cursor: pointer; font: 12px system-ui, sans-serif; }
+  mark.hit { background: #5a4700; color: inherit; padding: 0; }
+  mark.hit.current { background: #e3b341; color: #111318; }
+  @media (max-width: 560px) {
+    header { gap: 6px 10px; padding: 6px 10px; }
+    #screen { padding: 0 12px 48px 6px; }
+    .block:first-child { margin-top: 6px; }
+    .block-head { gap: 2px 8px; padding: 4px 6px; }
+    .cmd { flex-basis: 100%; order: 2; }
+    .meta { max-width: 45vw; }
+    .meta.pwd { max-width: 60vw; }
+    #find-count { min-width: 40px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>ssh-bridge 观察页</h1>
+  <span id="status">连接中…</span>
+  <span id="hint"></span>
+  <span class="spacer"></span>
+  <button id="find-toggle" class="tool" type="button" title="查找 (Ctrl+F)">⌕</button>
+</header>
+<div id="findbar" hidden>
+  <input id="find-input" type="text" placeholder="查找" autocomplete="off" spellcheck="false">
+  <span id="find-count">0/0</span>
+  <button id="find-prev" class="tool" type="button" title="上一个 (Shift+Enter)">↑</button>
+  <button id="find-next" class="tool" type="button" title="下一个 (Enter)">↓</button>
+  <button id="find-close" class="tool" type="button" title="关闭 (Esc)">×</button>
+</div>
+<nav id="tabs"></nav>
+<div id="empty">等待终端…</div>
+<main>
+  <div id="screen" hidden></div>
+  <div id="overview" hidden></div>
+  <button id="follow" type="button" hidden>跳到最新</button>
+</main>
+<script>
+(() => {
+  "use strict";
+  const tabsEl = document.getElementById("tabs");
+  const screenEl = document.getElementById("screen");
+  const overviewEl = document.getElementById("overview");
+  const followEl = document.getElementById("follow");
+  const emptyEl = document.getElementById("empty");
+  const statusEl = document.getElementById("status");
+  const hintEl = document.getElementById("hint");
+  const findbarEl = document.getElementById("findbar");
+  const findInputEl = document.getElementById("find-input");
+  const findCountEl = document.getElementById("find-count");
+  const findToggleEl = document.getElementById("find-toggle");
+
+  const ANSI16 = ["#3b4048", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d7dae0",
+                  "#5c6370", "#ff7b85", "#b4e08a", "#ffd68a", "#7cc4ff", "#d99aec", "#7ad4de", "#ffffff"];
+  const CUBE = [0, 95, 135, 175, 215, 255];
+  const DEFAULT_BG = "#111318";
+  const DEFAULT_FG = "#d7dae0";
+  const MAX_MATCHES = 5000;
+  const MAX_CLIENT_LINES = 12000;
+  const KEEP_CLIENT_LINES = 10000;
+  const MAX_CLIENT_FINISHED_BLOCKS = 256;
+
+  const terminals = new Map(); // key -> {info, lines, partial, blocks, order, dom, tab, lock, wrap}
+  let active = null;
+  let socket = null;
+  let autoFollow = true;
+  let findTimer = 0;
+  const find = { open: false, query: "", matches: [], byLine: new Map(), current: -1 };
+
+  const keyOf = (t) => t.host + "\u0000" + t.terminal;
+  const labelOf = (t) => (t.label ? t.label + " (" + t.terminal + ")" : t.terminal) + " · " + t.host;
+  const stateOf = (terminal) => terminal.info.state || "IDLE";
+  const isLocked = (terminal) => stateOf(terminal) === "LOCKED_BY_HUMAN";
+  const activeTerminal = () => (active === null ? null : terminals.get(active));
+
+  function toHex(n) { return n.toString(16).padStart(2, "0"); }
+  function rgbCss(r, g, b) { return "#" + toHex(r) + toHex(g) + toHex(b); }
+  function xterm256(n) {
+    if (n < 16) return ANSI16[n];
+    if (n < 232) {
+      const v = n - 16;
+      return rgbCss(CUBE[Math.floor(v / 36)], CUBE[Math.floor((v % 36) / 6)], CUBE[v % 6]);
+    }
+    const gray = 8 + (n - 232) * 10;
+    return rgbCss(gray, gray, gray);
+  }
+  function colorCss(value) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      const n = Math.max(0, Math.min(255, Math.trunc(value)));
+      return n < 16 ? ANSI16[n] : xterm256(n);
+    }
+    if (typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value)) return value;
+    return null;
+  }
+  function safeLink(url) {
+    return typeof url === "string" && /^https?:\/\//i.test(url) && !/[\x00-\x1f\s]/.test(url);
+  }
+  function formatDuration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    if (ms < 1000) return Math.round(ms) + "ms";
+    const s = ms / 1000;
+    if (s < 60) return s.toFixed(1) + "s";
+    const m = Math.floor(s / 60);
+    const rest = Math.floor(s % 60);
+    if (m < 60) return m + "m" + String(rest).padStart(2, "0") + "s";
+    const h = Math.floor(m / 60);
+    return h + "h" + String(m % 60).padStart(2, "0") + "m";
+  }
+
+  function send(command) {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command));
+  }
+
+  function toggleTakeover(terminal) {
+    send({
+      type: isLocked(terminal) ? "release" : "takeover",
+      host: terminal.info.host,
+      terminal: terminal.info.terminal,
+    });
+  }
+
+  function sendInput(terminal, data) {
+    if (!isLocked(terminal) || !data) return;
+    send({
+      type: "input",
+      host: terminal.info.host,
+      terminal: terminal.info.terminal,
+      data,
+    });
+  }
+
+  function ensureTerminal(info) {
+    const key = keyOf(info);
+    let terminal = terminals.get(key);
+    if (!terminal) {
+      const wrap = document.createElement("span");
+      wrap.className = "tabwrap";
+      const tab = document.createElement("button");
+      tab.type = "button";
+      tab.className = "tab";
+      tab.addEventListener("click", () => selectTerminal(key));
+      const lock = document.createElement("button");
+      lock.type = "button";
+      lock.className = "lock";
+      lock.title = "接管该终端：接管后模型的指令会被拒绝，键盘输入直通";
+      lock.addEventListener("click", (event) => {
+        event.stopPropagation();
+        selectTerminal(key);
+        toggleTakeover(terminal);
+      });
+      wrap.appendChild(tab);
+      wrap.appendChild(lock);
+      terminal = {
+        info: { host: info.host, terminal: info.terminal, label: info.label, state: info.state || "IDLE" },
+        lines: [], partial: null, blocks: new Map(), order: [], dom: null,
+        tab, lock, wrap,
+      };
+      terminals.set(key, terminal);
+      tabsEl.appendChild(wrap);
+      if (active === null) active = key;
+    } else {
+      Object.assign(terminal.info, info);
+    }
+    terminal.tab.textContent = "";
+    const dot = document.createElement("span");
+    dot.className = "dot";
+    terminal.tab.appendChild(dot);
+    terminal.tab.appendChild(document.createTextNode(labelOf(terminal.info)));
+    return terminal;
+  }
+
+  function selectTerminal(key) {
+    if (key !== active) {
+      const previous = activeTerminal();
+      if (previous) previous.dom = null;
+      active = key;
+      autoFollow = true;
+      followEl.hidden = true;
+      recomputeMatches();
+    }
+    renderChrome();
+    renderActive();
+    if (autoFollow) scrollToBottom();
+  }
+
+  function renderChrome() {
+    for (const [key, terminal] of terminals) {
+      const locked = isLocked(terminal);
+      terminal.tab.classList.toggle("active", key === active);
+      terminal.tab.classList.toggle("running", !locked && terminal.info.state === "RUNNING");
+      terminal.wrap.classList.toggle("locked", locked);
+      terminal.lock.textContent = locked ? "交还" : "接管";
+    }
+    const terminal = activeTerminal();
+    hintEl.textContent = terminal && isLocked(terminal) ? "已接管：键盘输入直通该终端" : "";
+    if (!terminal) {
+      screenEl.hidden = true;
+      overviewEl.hidden = true;
+      followEl.hidden = true;
+      emptyEl.hidden = false;
+      emptyEl.textContent = terminals.size > 0 ? "选择一个终端" : "等待终端…";
+      return;
+    }
+    emptyEl.hidden = true;
+    screenEl.hidden = false;
+  }
+
+  // ---------- 查找 ----------
+  function escapeRegex(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  function recomputeMatches() {
+    find.matches = [];
+    find.byLine = new Map();
+    const terminal = activeTerminal();
+    if (!find.query || !terminal) {
+      find.current = -1;
+      return;
+    }
+    const regexp = new RegExp(escapeRegex(find.query), "gi");
+    const scan = terminal.lines.slice();
+    if (terminal.partial) scan.push(terminal.partial);
+    for (let lineIndex = 0; lineIndex < scan.length && find.matches.length < MAX_MATCHES; lineIndex += 1) {
+      const text = scan[lineIndex].text;
+      regexp.lastIndex = 0;
+      let match;
+      while ((match = regexp.exec(text)) !== null && find.matches.length < MAX_MATCHES) {
+        if (match[0].length === 0) {
+          regexp.lastIndex += 1;
+          continue;
+        }
+        const entry = {
+          line: lineIndex,
+          start: match.index,
+          end: match.index + match[0].length,
+          index: find.matches.length,
+        };
+        find.matches.push(entry);
+        let list = find.byLine.get(lineIndex);
+        if (!list) {
+          list = [];
+          find.byLine.set(lineIndex, list);
+        }
+        list.push(entry);
+      }
+    }
+    if (find.matches.length === 0) find.current = -1;
+    else if (find.current < 0 || find.current >= find.matches.length) find.current = 0;
+  }
+  function updateFindCount() {
+    if (!find.open) return;
+    const total = find.matches.length;
+    const current = find.current >= 0 ? find.current + 1 : 0;
+    findCountEl.textContent = current + "/" + total;
+    findCountEl.classList.toggle("empty", find.query.length > 0 && total === 0);
+  }
+  function matchesForLine(lineIndex) {
+    if (!find.open || !find.query) return null;
+    return find.byLine.get(lineIndex) || null;
+  }
+  function openFind() {
+    find.open = true;
+    findbarEl.hidden = false;
+    findInputEl.focus();
+    findInputEl.select();
+    if (findInputEl.value !== find.query) {
+      find.query = findInputEl.value;
+      find.current = -1;
+      recomputeMatches();
+      renderActive();
+      revealCurrentMatchIfAny();
+    }
+    updateFindCount();
+  }
+  function closeFind() {
+    clearTimeout(findTimer);
+    find.open = false;
+    findbarEl.hidden = true;
+    find.query = "";
+    findInputEl.value = "";
+    find.matches = [];
+    find.byLine = new Map();
+    find.current = -1;
+    renderActive();
+    if (autoFollow) scrollToBottom();
+    updateFindCount();
+  }
+  function runFind() {
+    find.query = findInputEl.value;
+    find.current = -1;
+    recomputeMatches();
+    renderActive();
+    revealCurrentMatchIfAny();
+    updateFindCount();
+  }
+  function syncFindIfNeeded() {
+    if (findInputEl.value !== find.query) {
+      clearTimeout(findTimer);
+      find.query = findInputEl.value;
+      find.current = -1;
+      recomputeMatches();
+      renderActive();
+      revealCurrentMatchIfAny();
+    }
+  }
+  function findStep(delta) {
+    if (find.matches.length === 0) {
+      updateFindCount();
+      return;
+    }
+    find.current = (find.current + delta + find.matches.length) % find.matches.length;
+    renderActive();
+    revealCurrentMatchIfAny();
+    updateFindCount();
+  }
+  function revealCurrentMatchIfAny() {
+    if (!find.open || find.current < 0) return;
+    const mark = screenEl.querySelector("mark.hit.current");
+    if (mark) mark.scrollIntoView({ block: "center" });
+  }
+
+  // ---------- 行与样式 ----------
+  function lineFrom(text, runs, blockId) {
+    return {
+      text: typeof text === "string" ? text : "",
+      runs: Array.isArray(runs) ? runs : null,
+      blockId: typeof blockId === "number" ? blockId : null,
+    };
+  }
+  function frameLines(event) {
+    const lines = Array.isArray(event.lines) ? event.lines : [];
+    const runs = Array.isArray(event.runs) ? event.runs : [];
+    const lineBlocks = Array.isArray(event.line_blocks) ? event.line_blocks : [];
+    const parsed = lines.map((text, i) => lineFrom(text, runs[i], lineBlocks[i]));
+    let partial = null;
+    if (event.partial === true && parsed.length > 0) partial = parsed.pop();
+    return { lines: parsed, partial };
+  }
+  function blockFrom(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.id !== "number") return null;
+    return {
+      id: raw.id,
+      command: typeof raw.command === "string" ? raw.command : "",
+      pwd: typeof raw.pwd === "string" ? raw.pwd : null,
+      started_ms: typeof raw.started_ms === "number" ? raw.started_ms : 0,
+      duration_ms: typeof raw.duration_ms === "number" ? raw.duration_ms : null,
+      exit_code: typeof raw.exit_code === "number" ? raw.exit_code : null,
+      status: typeof raw.status === "string" ? raw.status : "running",
+    };
+  }
+  function applyBlocks(terminal, rawBlocks) {
+    const blocks = Array.isArray(rawBlocks) ? rawBlocks : [];
+    for (const raw of blocks) {
+      const block = blockFrom(raw);
+      if (!block) continue;
+      if (!terminal.blocks.has(block.id)) terminal.order.push(block.id);
+      terminal.blocks.set(block.id, block);
+    }
+    terminal.order.sort((a, b) => a - b);
+  }
+  function pruneTerminal(terminal) {
+    let changed = false;
+    if (terminal.lines.length > MAX_CLIENT_LINES) {
+      terminal.lines.splice(0, terminal.lines.length - KEEP_CLIENT_LINES);
+      changed = true;
+    }
+    const finished = [];
+    for (const id of terminal.order) {
+      const block = terminal.blocks.get(id);
+      if (block && block.status !== "running") finished.push(id);
+    }
+    if (finished.length > MAX_CLIENT_FINISHED_BLOCKS) {
+      const drop = new Set(finished.slice(0, finished.length - MAX_CLIENT_FINISHED_BLOCKS));
+      for (const id of drop) terminal.blocks.delete(id);
+      terminal.order = terminal.order.filter((id) => terminal.blocks.has(id));
+      for (const line of terminal.lines) {
+        if (line.blockId !== null && drop.has(line.blockId)) line.blockId = null;
+      }
+      if (terminal.partial && terminal.partial.blockId !== null && drop.has(terminal.partial.blockId)) {
+        terminal.partial.blockId = null;
+      }
+      changed = true;
+    }
+    return changed;
+  }
+
+  function applyRunStyle(el, run) {
+    const attrs = Array.isArray(run.attrs) ? run.attrs : [];
+    const fg = colorCss(run.fg);
+    const bg = colorCss(run.bg);
+    if (attrs.includes("inverse")) {
+      el.style.color = bg || DEFAULT_BG;
+      el.style.backgroundColor = fg || DEFAULT_FG;
+    } else {
+      if (fg) el.style.color = fg;
+      if (bg) el.style.backgroundColor = bg;
+    }
+    const decorations = [];
+    if (attrs.includes("underline")) decorations.push("underline");
+    if (attrs.includes("strike")) decorations.push("line-through");
+    if (attrs.includes("overline")) decorations.push("overline");
+    if (decorations.length) {
+      el.style.textDecoration = decorations.join(" ");
+      const ulc = colorCss(run.underline_color);
+      if (ulc) el.style.textDecorationColor = ulc;
+    }
+    if (attrs.includes("bold")) el.style.fontWeight = "600";
+    if (attrs.includes("dim")) el.style.opacity = "0.65";
+    if (attrs.includes("italic")) el.style.fontStyle = "italic";
+    if (attrs.includes("hidden")) el.style.visibility = "hidden";
+  }
+
+  function appendTextWithMarks(parent, text, lineOffset, matches) {
+    if (!text) return;
+    if (!matches || matches.length === 0) {
+      parent.appendChild(document.createTextNode(text));
+      return;
+    }
+    const runEnd = lineOffset + text.length;
+    let pos = lineOffset;
+    for (const match of matches) {
+      if (match.end <= pos) continue;
+      if (match.start >= runEnd) break;
+      const start = Math.max(match.start, pos);
+      const end = Math.min(match.end, runEnd);
+      if (start > pos) {
+        parent.appendChild(document.createTextNode(text.slice(pos - lineOffset, start - lineOffset)));
+      }
+      const mark = document.createElement("mark");
+      mark.className = match.index === find.current ? "hit current" : "hit";
+      mark.textContent = text.slice(start - lineOffset, end - lineOffset);
+      parent.appendChild(mark);
+      pos = end;
+    }
+    if (pos < runEnd) {
+      parent.appendChild(document.createTextNode(text.slice(pos - lineOffset)));
+    }
+  }
+
+  function buildLineElement(line, lineIndex) {
+    const el = document.createElement("div");
+    el.className = "line";
+    const matches = lineIndex >= 0 ? matchesForLine(lineIndex) : null;
+    let stderr = false;
+    const runs = Array.isArray(line.runs) && line.runs.length ? line.runs : null;
+    if (runs) {
+      let offset = 0;
+      for (const run of runs) {
+        if (!run || typeof run !== "object") continue;
+        const len = typeof run.len === "number" && run.len > 0 ? Math.trunc(run.len) : 0;
+        if (len === 0) continue;
+        const slice = line.text.slice(offset, offset + len);
+        if (slice.length === 0) break;
+        if (run.src === "err") stderr = true;
+        const span = document.createElement("span");
+        applyRunStyle(span, run);
+        appendTextWithMarks(span, slice, offset, matches);
+        const link = safeLink(run.link) ? run.link : null;
+        if (link) {
+          const a = document.createElement("a");
+          a.className = "link";
+          a.href = link;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.title = link;
+          a.addEventListener("click", (event) => {
+            if (!(event.ctrlKey || event.metaKey)) event.preventDefault();
+          });
+          a.appendChild(span);
+          el.appendChild(a);
+        } else {
+          el.appendChild(span);
+        }
+        offset += len;
+        if (offset >= line.text.length) break;
+      }
+      if (offset < line.text.length) {
+        const rest = document.createElement("span");
+        appendTextWithMarks(rest, line.text.slice(offset), offset, matches);
+        el.appendChild(rest);
+      }
+    } else {
+      appendTextWithMarks(el, line.text, 0, matches);
+    }
+    if (stderr) {
+      el.classList.add("stderr");
+      el.title = "stderr";
+    }
+    return el;
+  }
+
+  // ---------- 命令段与渲染 ----------
+  function statusText(status) {
+    if (status === "ok") return "✓ 成功";
+    if (status === "failed") return "✕ 失败";
+    if (status === "incomplete") return "⚠ 未完成";
+    return "● 运行中";
+  }
+  function fillBlockHead(head, block) {
+    head.replaceChildren();
+    head.classList.remove("ok", "failed", "running", "incomplete", "fallback");
+    if (!block) return;
+    const status = ["ok", "failed", "running", "incomplete"].includes(block.status) ? block.status : "running";
+    head.classList.add(status);
+    const badge = document.createElement("span");
+    badge.className = "badge";
+    badge.textContent = statusText(status);
+    head.appendChild(badge);
+    const cmd = document.createElement("code");
+    cmd.className = "cmd";
+    const prompt = document.createElement("span");
+    prompt.className = "prompt";
+    prompt.textContent = "$";
+    cmd.appendChild(prompt);
+    cmd.appendChild(document.createTextNode(block.command));
+    head.appendChild(cmd);
+    if (block.pwd) {
+      const pwd = document.createElement("span");
+      pwd.className = "meta pwd";
+      pwd.textContent = block.pwd;
+      pwd.title = block.pwd;
+      head.appendChild(pwd);
+    }
+    const duration = document.createElement("span");
+    duration.className = "meta duration";
+    if (status === "running") {
+      const started = block.started_ms || Date.now();
+      duration.dataset.started = String(started);
+      duration.textContent = formatDuration(Math.max(0, Date.now() - started));
+    } else if (block.duration_ms !== null) {
+      duration.textContent = formatDuration(block.duration_ms);
+    }
+    if (duration.textContent) head.appendChild(duration);
+    if (status === "failed") {
+      const exit = document.createElement("span");
+      exit.className = "meta exit";
+      exit.textContent = block.exit_code !== null ? "exit " + block.exit_code : "无退出码";
+      head.appendChild(exit);
+    } else if (status === "ok") {
+      const exit = document.createElement("span");
+      exit.className = "meta exit";
+      exit.textContent = "exit 0";
+      head.appendChild(exit);
+    } else if (status === "incomplete") {
+      const note = document.createElement("span");
+      note.className = "meta";
+      note.textContent = "终端已断开";
+      head.appendChild(note);
+    }
+  }
+  function createSection(terminal, key, fallbackLabel) {
+    const section = document.createElement("section");
+    section.className = "block";
+    let head = null;
+    if (key === null) {
+      section.dataset.fallback = "1";
+      head = document.createElement("header");
+      head.className = "block-head fallback";
+      head.title = fallbackLabel === "更早输出" ? "这些行早于当前保留的命令段" : "没有归属到保留命令段的输出";
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = fallbackLabel || "更早输出";
+      head.appendChild(badge);
+      head.hidden = terminal.blocks.size === 0;
+    } else {
+      const block = terminal.blocks.get(key);
+      section.dataset.block = String(key);
+      head = document.createElement("header");
+      head.className = "block-head";
+      head.title = block ? block.command + (block.pwd ? "\n" + block.pwd : "") : "";
+      head.addEventListener("click", () => scrollToBlock(terminal, key));
+      fillBlockHead(head, block);
+    }
+    section.appendChild(head);
+    const linesEl = document.createElement("div");
+    linesEl.className = "block-lines";
+    section.appendChild(linesEl);
+    const entry = { section, head, linesEl, key };
+    section._entry = entry;
+    return entry;
+  }
+  function ensureDom(terminal) {
+    if (!terminal.dom) terminal.dom = { sections: new Map(), partialEl: null };
+    return terminal.dom;
+  }
+  function sectionKeyFor(terminal, blockId) {
+    return blockId !== null && terminal.blocks.has(blockId) ? blockId : null;
+  }
+  function ensureSection(terminal, blockId) {
+    const dom = ensureDom(terminal);
+    const key = sectionKeyFor(terminal, blockId);
+    if (key === null) {
+      const last = screenEl.lastElementChild;
+      if (last && last.dataset.fallback === "1") return last._entry;
+      const label = screenEl.querySelector("section[data-block]") ? "其他输出" : "更早输出";
+      const entry = createSection(terminal, null, label);
+      screenEl.appendChild(entry.section);
+      syncFallbackHead(terminal);
+      return entry;
+    }
+    let entry = dom.sections.get(key);
+    if (entry) return entry;
+    entry = createSection(terminal, key);
+    dom.sections.set(key, entry);
+    screenEl.appendChild(entry.section);
+    return entry;
+  }
+  function syncFallbackHead(terminal) {
+    if (!terminal.dom) return;
+    for (const head of screenEl.querySelectorAll("section[data-fallback] > .block-head")) {
+      head.hidden = terminal.blocks.size === 0;
+    }
+  }
+  function updateBlockHead(terminal, block) {
+    if (!terminal.dom) return;
+    const entry = terminal.dom.sections.get(block.id);
+    if (!entry || !entry.head) return;
+    entry.head.title = block.command + (block.pwd ? "\n" + block.pwd : "");
+    fillBlockHead(entry.head, block);
+  }
+  function renderActive() {
+    const terminal = activeTerminal();
+    if (!terminal) return;
+    const previousScroll = screenEl.scrollTop;
+    terminal.dom = null;
+    overviewEl.replaceChildren();
+    screenEl.replaceChildren();
+    const dom = ensureDom(terminal);
+    const fragment = document.createDocumentFragment();
+    const items = terminal.lines.map((line, idx) => ({ line, idx, partial: false }));
+    if (terminal.partial) {
+      items.push({ line: terminal.partial, idx: terminal.lines.length, partial: true });
+    }
+    const order = terminal.order.filter((id) => terminal.blocks.has(id));
+    let orderIndex = 0;
+    let emittedAny = false;
+    let lastKey = Symbol("none");
+    let currentEntry = null;
+    const emitBlock = (id) => {
+      const entry = createSection(terminal, id);
+      dom.sections.set(id, entry);
+      fragment.appendChild(entry.section);
+      emittedAny = true;
+      return entry;
+    };
+    const emitFallback = () => {
+      const entry = createSection(terminal, null, emittedAny ? "其他输出" : "更早输出");
+      fragment.appendChild(entry.section);
+      emittedAny = true;
+      return entry;
+    };
+    for (const item of items) {
+      const key = sectionKeyFor(terminal, item.line.blockId);
+      if (key === null) {
+        if (lastKey !== null) {
+          currentEntry = emitFallback();
+          lastKey = null;
+        }
+      } else if (lastKey !== key) {
+        while (orderIndex < order.length && order[orderIndex] < key) {
+          const skipped = order[orderIndex];
+          orderIndex += 1;
+          if (!dom.sections.has(skipped)) emitBlock(skipped);
+        }
+        currentEntry = dom.sections.get(key) || emitBlock(key);
+        while (orderIndex < order.length && order[orderIndex] <= key) orderIndex += 1;
+        lastKey = key;
+      }
+      const el = buildLineElement(item.line, item.idx);
+      currentEntry.linesEl.appendChild(el);
+      if (item.partial) dom.partialEl = el;
+    }
+    while (orderIndex < order.length) {
+      const id = order[orderIndex];
+      orderIndex += 1;
+      if (!dom.sections.has(id)) emitBlock(id);
+    }
+    screenEl.appendChild(fragment);
+    screenEl.scrollTop = previousScroll;
+    syncFallbackHead(terminal);
+    updateOverview();
+    updateFindCount();
+  }
+
+  function applySnapshot(terminal, event) {
+    terminal.blocks.clear();
+    terminal.order = [];
+    applyBlocks(terminal, event.blocks);
+    const parsed = frameLines(event);
+    terminal.lines = parsed.lines;
+    terminal.partial = parsed.partial;
+    if (terminal !== activeTerminal()) {
+      terminal.dom = null;
+      return;
+    }
+    if (find.open && find.query) recomputeMatches();
+    autoFollow = true;
+    followEl.hidden = true;
+    renderChrome();
+    renderActive();
+    scrollToBottom();
+  }
+
+  function updateFrameBlockHeads(terminal, rawBlocks) {
+    const blocks = Array.isArray(rawBlocks) ? rawBlocks : [];
+    for (const raw of blocks) {
+      const block = blockFrom(raw);
+      if (!block) continue;
+      if (!terminal.dom.sections.has(block.id)) {
+        ensureSection(terminal, block.id);
+      } else {
+        updateBlockHead(terminal, block);
+      }
+    }
+  }
+
+  function applyLinesFrame(terminal, event) {
+    const rawLines = Array.isArray(event.lines) ? event.lines : [];
+    const blocksOnly = rawLines.length === 0 && event.partial !== true;
+    applyBlocks(terminal, event.blocks);
+    const parsed = blocksOnly ? null : frameLines(event);
+    if (parsed) {
+      if (parsed.lines.length > 0) terminal.lines.push(...parsed.lines);
+      terminal.partial = parsed.partial;
+    }
+    const pruned = pruneTerminal(terminal);
+    if (terminal !== activeTerminal()) {
+      if (pruned) terminal.dom = null;
+      return;
+    }
+    renderChrome();
+    if (blocksOnly && terminal.dom && !pruned) {
+      updateFrameBlockHeads(terminal, event.blocks);
+      syncFallbackHead(terminal);
+      updateOverview();
+      if (autoFollow) scrollToBottom();
+      return;
+    }
+    if (find.open && find.query) {
+      recomputeMatches();
+      renderActive();
+      if (autoFollow) scrollToBottom();
+      return;
+    }
+    if (pruned || !terminal.dom || !parsed) {
+      renderActive();
+      if (autoFollow) scrollToBottom();
+      return;
+    }
+    updateFrameBlockHeads(terminal, event.blocks);
+    if (terminal.dom.partialEl) {
+      terminal.dom.partialEl.remove();
+      terminal.dom.partialEl = null;
+    }
+    for (const line of parsed.lines) {
+      const entry = ensureSection(terminal, line.blockId);
+      entry.linesEl.appendChild(buildLineElement(line, -1));
+    }
+    if (parsed.partial) {
+      const entry = ensureSection(terminal, parsed.partial.blockId);
+      const el = buildLineElement(parsed.partial, -1);
+      entry.linesEl.appendChild(el);
+      terminal.dom.partialEl = el;
+    }
+    syncFallbackHead(terminal);
+    updateOverview();
+    if (autoFollow) scrollToBottom();
+  }
+
+  // ---------- 导航与跟随 ----------
+  function scrollToBottom() {
+    screenEl.scrollTop = screenEl.scrollHeight;
+    autoFollow = true;
+    followEl.hidden = true;
+  }
+  function updateFollowState() {
+    const near = screenEl.scrollHeight - screenEl.scrollTop - screenEl.clientHeight < 40;
+    autoFollow = near;
+    followEl.hidden = near || activeTerminal() === null;
+  }
+  function scrollToBlock(terminal, blockId) {
+    if (!terminal.dom) return;
+    const entry = terminal.dom.sections.get(blockId);
+    if (!entry) return;
+    entry.section.scrollIntoView({ block: "start" });
+    updateFollowState();
+  }
+  function jumpBlock(direction) {
+    const terminal = activeTerminal();
+    if (!terminal || !terminal.dom) return;
+    const sections = [];
+    for (const id of terminal.order) {
+      const entry = terminal.dom.sections.get(id);
+      if (entry) sections.push(entry.section);
+    }
+    if (sections.length === 0) return;
+    const top = screenEl.scrollTop;
+    let target = null;
+    if (direction > 0) {
+      target = sections.find((section) => section.offsetTop > top + 4) || sections[sections.length - 1];
+    } else {
+      const above = sections.filter((section) => section.offsetTop < top - 4);
+      target = above.length ? above[above.length - 1] : sections[0];
+    }
+    if (!target) return;
+    target.scrollIntoView({ block: "start" });
+    updateFollowState();
+  }
+  function updateOverview() {
+    const terminal = activeTerminal();
+    if (!terminal || !terminal.dom || terminal.order.length === 0) {
+      overviewEl.hidden = true;
+      overviewEl.replaceChildren();
+      return;
+    }
+    const total = Math.max(1, screenEl.scrollHeight);
+    const entries = [];
+    for (const id of terminal.order) {
+      const entry = terminal.dom.sections.get(id);
+      const block = terminal.blocks.get(id);
+      if (entry && block) entries.push({ entry, block });
+    }
+    if (entries.length === 0) {
+      overviewEl.hidden = true;
+      overviewEl.replaceChildren();
+      return;
+    }
+    overviewEl.hidden = false;
+    const fragment = document.createDocumentFragment();
+    for (const { entry, block } of entries) {
+      const mark = document.createElement("button");
+      mark.type = "button";
+      const status = ["ok", "failed", "running", "incomplete"].includes(block.status) ? block.status : "running";
+      mark.className = "omark " + status;
+      const ratio = Math.min(1, Math.max(0, entry.section.offsetTop / total));
+      mark.style.top = (ratio * 100).toFixed(3) + "%";
+      mark.title = block.command;
+      mark.addEventListener("click", (event) => {
+        event.stopPropagation();
+        scrollToBlock(terminal, block.id);
+      });
+      fragment.appendChild(mark);
+    }
+    overviewEl.replaceChildren(fragment);
+  }
+
+  screenEl.addEventListener("scroll", updateFollowState);
+  followEl.addEventListener("click", () => scrollToBottom());
+  findToggleEl.addEventListener("click", () => (find.open ? closeFind() : openFind()));
+  document.getElementById("find-prev").addEventListener("click", () => {
+    syncFindIfNeeded();
+    findStep(-1);
+  });
+  document.getElementById("find-next").addEventListener("click", () => {
+    syncFindIfNeeded();
+    findStep(1);
+  });
+  document.getElementById("find-close").addEventListener("click", () => closeFind());
+  findInputEl.addEventListener("input", () => {
+    clearTimeout(findTimer);
+    findTimer = setTimeout(runFind, 120);
+  });
+  findInputEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      clearTimeout(findTimer);
+      if (findInputEl.value !== find.query) runFind();
+      else findStep(event.shiftKey ? -1 : 1);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      closeFind();
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (active !== null) updateOverview();
+  });
+
+  // 运行中段的耗时定时刷新。
+  setInterval(() => {
+    const terminal = activeTerminal();
+    if (!terminal || !terminal.dom) return;
+    const now = Date.now();
+    for (const el of screenEl.querySelectorAll(".block-head.running .meta.duration")) {
+      const started = Number(el.dataset.started);
+      if (Number.isFinite(started) && started > 0) {
+        el.textContent = formatDuration(Math.max(0, now - started));
+      }
+    }
+  }, 500);
+
+  // 只有被接管的终端接受键盘：可打印字符、Enter / Tab / Backspace / Escape 与 Ctrl+C。
+  // 输入原样写入当前命令的 stdin（没有 PTY，Ctrl+C 只是一段字节）。
+  document.addEventListener("keydown", (event) => {
+    const target = event.target;
+    const typing = target instanceof HTMLElement
+      && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      openFind();
+      return;
+    }
+    if (typing) return;
+    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+      event.preventDefault();
+      jumpBlock(event.key === "ArrowDown" ? 1 : -1);
+      return;
+    }
+    if (event.key === "Escape" && find.open) {
+      event.preventDefault();
+      closeFind();
+      return;
+    }
+    if (find.open) return;
+    const terminal = activeTerminal();
+    if (!terminal || !isLocked(terminal) || event.isComposing) return;
+    const special = { Enter: "\n", Tab: "\t", Backspace: "\u007f", Escape: "\u001b" };
+    let data = null;
+    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "c") {
+      data = "\u0003";
+    } else if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+      if (Object.prototype.hasOwnProperty.call(special, event.key)) data = special[event.key];
+      else if (event.key.length === 1) data = event.key;
+    }
+    if (data === null) return;
+    event.preventDefault();
+    sendInput(terminal, data);
+  });
+
+  function connect() {
+    const protocol = location.protocol === "https:" ? "wss" : "ws";
+    socket = new WebSocket(`${protocol}://${location.host}/ws`);
+    socket.addEventListener("open", () => {
+      statusEl.textContent = "已连接";
+      statusEl.classList.add("online");
+      socket.send(JSON.stringify({ type: "subscribe" }));
+    });
+    socket.addEventListener("message", (message) => {
+      let event;
+      try { event = JSON.parse(message.data); } catch { return; }
+      if (!event || typeof event.type !== "string") return;
+      if (event.type === "terminals") {
+        for (const info of event.list || []) {
+          const terminal = ensureTerminal(info);
+          terminal.info.state = info.state;
+        }
+        renderChrome();
+      } else if (event.type === "snapshot") {
+        const terminal = ensureTerminal({ host: event.host, terminal: event.terminal });
+        applySnapshot(terminal, event);
+      } else if (event.type === "lines") {
+        const terminal = ensureTerminal({ host: event.host, terminal: event.terminal });
+        applyLinesFrame(terminal, event);
+      } else if (event.type === "state") {
+        const terminal = ensureTerminal({ host: event.host, terminal: event.terminal, state: event.state });
+        terminal.info.state = event.state;
+        renderChrome();
+      } else if (event.type === "error") {
+        statusEl.textContent = "错误：" + event.message;
+      }
+    });
+    socket.addEventListener("close", () => {
+      statusEl.textContent = "连接断开，2 秒后重连…";
+      statusEl.classList.remove("online");
+      setTimeout(connect, 2000);
+    });
+    socket.addEventListener("error", () => socket.close());
+  }
+
+  connect();
+})();
+</script>
+</body>
+</html>

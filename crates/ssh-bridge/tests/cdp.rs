@@ -108,10 +108,14 @@ impl TerminalFeed for FakeFeed {
             total_lines: (committed + usize::from(partial)) as u64,
             lines,
             partial,
+            runs: Vec::new(),
+            line_blocks: Vec::new(),
+            blocks: Vec::new(),
+            blocks_cursor: 0,
         }
     }
 
-    fn delta_since(&self, cursor: u64) -> FeedDelta {
+    fn delta_since(&self, cursor: u64, _blocks_cursor: u64) -> FeedDelta {
         let inner = lock(&self.inner);
         let committed = inner.lines.len();
         let start = (cursor as usize).min(committed);
@@ -125,6 +129,10 @@ impl TerminalFeed for FakeFeed {
             total_lines: (committed + usize::from(partial)) as u64,
             lines,
             partial,
+            runs: Vec::new(),
+            line_blocks: Vec::new(),
+            blocks: Vec::new(),
+            blocks_cursor: 0,
         }
     }
 

@@ -56,14 +56,28 @@
 //!   订阅时先给的历史视图。`lines` 是屏幕缓冲里最近至多 10000 行（受字节预算限制时
 //!   少给）；`cursor` 是最后一条**已换行结束**行的序号；`partial=true` 表示 `lines`
 //!   的最后一条是尚未结束的当前行，后续增量会重复下发它以便覆盖。
+//!   可选增量字段：`runs`（与 `lines` 等长平行数组，`null` 表示整行 stdout 默认样式；
+//!   每项是顺序的样式段，`len` 以 UTF-16 码元计、与行文本长度一致，段字段 `len`、
+//!   `src`（`"err"` 表示 stderr，stdout 省略）、`fg`/`bg`/`underline_color`（0..15 为
+//!   16 色索引、16..255 为 xterm 256 索引、真彩为 `"#rrggbb"`）、`attrs`（`bold` /
+//!   `dim` / `italic` / `underline` / `inverse` / `hidden` / `strike` / `overline`）、
+//!   `link`（仅 http/https）；每行最多 128 段，超出后余下字符沿用当前段属性）、
+//!   `line_blocks`（与 `lines` 等长平行数组，元素为命令段 id 或 `null`）、`blocks`
+//!   （可见命令段数组）、`blocks_cursor`（命令段修订游标）。
 //! - `{"type":"lines","host","terminal","cursor","lines":[...],"partial"?}`：
 //!   增量。`lines` 只包含 `cursor` 之后新结束的行；若当前行仍在增长，最后一条以
 //!   `partial=true` 标出，客户端应覆盖自己的尾部而不是追加新行。`cursor` 随事件
 //!   单调前进或保持不变（只更新当前行时不变）。推荐沿用事件里的 `cursor` 作为下一次
-//!   重连/校验的起点。
+//!   重连/校验的起点。同样可带 `runs`、`line_blocks`；命令段有新建或状态更新时带
+//!   `blocks`（只含新建/更新的段）与 `blocks_cursor`，并允许 `lines: []` 的纯元数据
+//!   更新帧。命令段字段：`id`、`command`、`pwd?`、`start_seq`、`end_seq?`、
+//!   `started_ms`、`duration_ms?`、`exit_code?`、`status`（`running` / `ok` /
+//!   `failed` / `incomplete`）、`revision`。
 //! - `{"type":"state","host","terminal","state"}`：终端状态变化（`IDLE` / `RUNNING` /
 //!   `LOCKED_BY_HUMAN`）。接管与交还都会向所有订阅者广播一帧。
 //! - `{"type":"error","message"}`：订阅参数不成立等请求错误。
+//!
+//! 新增字段全部是可选的：旧客户端只读 `lines`/`cursor`/`partial` 仍可正常工作。
 //!
 //! # 一致性
 //!
@@ -98,6 +112,8 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
+
+pub use crate::screen::{Color, StreamSource, StyleRun};
 
 /// 默认绑定地址：只监听本机回环。
 pub const DEFAULT_BIND: &str = "127.0.0.1";
@@ -198,6 +214,31 @@ pub struct FeedInfo {
     pub is_default: bool,
 }
 
+/// 一次 `terminal_exec` 命令及其输出在观察页里的命令段元数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedBlock {
+    /// 命令段 id，单调递增。
+    pub id: u64,
+    /// 命令原文。
+    pub command: String,
+    /// 执行开始时已知的工作目录。
+    pub pwd: Option<String>,
+    /// 开始时屏幕 `total_lines`；本段输出行的序号大于它。
+    pub start_seq: u64,
+    /// 结束时屏幕 `total_lines`；运行中为 None。
+    pub end_seq: Option<u64>,
+    /// 开始时刻（Unix 纪元毫秒）。
+    pub started_ms: u64,
+    /// 耗时（毫秒）；运行中为 None。
+    pub duration_ms: Option<u64>,
+    /// 退出码；失败但不知道退出码、运行中或未完成时为 None。
+    pub exit_code: Option<i32>,
+    /// `running` / `ok` / `failed` / `incomplete`。
+    pub status: &'static str,
+    /// 单调修订号，用于按游标增量下发新建或状态更新的段。
+    pub revision: u64,
+}
+
 /// 订阅时下发的历史视图。
 #[derive(Debug)]
 pub struct FeedSnapshot {
@@ -209,6 +250,14 @@ pub struct FeedSnapshot {
     pub lines: Vec<String>,
     /// `lines` 的最后一条是否尚未结束。
     pub partial: bool,
+    /// 与 `lines` 平行的样式段；整行默认（stdout 且无 SGR）时为 None。
+    pub runs: Vec<Option<Vec<StyleRun>>>,
+    /// 与 `lines` 平行的命令段归属 id；不属于任何保留段时为 None。
+    pub line_blocks: Vec<Option<u64>>,
+    /// 当前可见的命令段（与保留行相交的已结束段 + 运行中的段）。
+    pub blocks: Vec<FeedBlock>,
+    /// 命令段修订游标；下次增量从此之后取新建或更新的段。
+    pub blocks_cursor: u64,
 }
 
 /// 一次增量视图。
@@ -222,6 +271,14 @@ pub struct FeedDelta {
     pub lines: Vec<String>,
     /// `lines` 的最后一条是否尚未结束。
     pub partial: bool,
+    /// 与 `lines` 平行的样式段。
+    pub runs: Vec<Option<Vec<StyleRun>>>,
+    /// 与 `lines` 平行的命令段归属 id。
+    pub line_blocks: Vec<Option<u64>>,
+    /// 修订号大于请求游标的命令段（新建或状态更新）。
+    pub blocks: Vec<FeedBlock>,
+    /// 当前命令段修订号。
+    pub blocks_cursor: u64,
 }
 
 /// 人类输入返回的将来；trait 对象需要装箱的 future。
@@ -236,8 +293,8 @@ pub trait TerminalFeed: Send + Sync {
     fn state(&self) -> String;
     /// 取最近 `max_lines` 行的历史视图。
     fn snapshot(&self, max_lines: usize) -> FeedSnapshot;
-    /// 取 `cursor`（最后一条已结束行的序号）之后的增量。
-    fn delta_since(&self, cursor: u64) -> FeedDelta;
+    /// 取行游标 `cursor` 之后的行增量，以及命令段游标 `blocks_cursor` 之后的段更新。
+    fn delta_since(&self, cursor: u64, blocks_cursor: u64) -> FeedDelta;
     /// 订阅变化通知；每次屏幕或状态变化都会推进该 watch 的版本号。
     fn changes(&self) -> watch::Receiver<u64>;
     /// 人类接管该终端；成功后 `state()` 应开始返回 `LOCKED_BY_HUMAN` 并推进版本号。
@@ -537,6 +594,8 @@ struct Subscription {
     changes: watch::Receiver<u64>,
     /// 最后一条已结束行的序号；增量从这里继续。
     cursor: u64,
+    /// 已下发命令段的修订号；增量从这里取新建或更新的命令段。
+    blocks_cursor: u64,
     state: String,
 }
 
@@ -741,6 +800,13 @@ async fn subscribe_one(
     if snapshot.partial {
         event["partial"] = Value::Bool(true);
     }
+    attach_line_metadata(&mut event, &snapshot.runs, &snapshot.line_blocks);
+    if !snapshot.blocks.is_empty() || snapshot.blocks_cursor > 0 {
+        event["blocks_cursor"] = json!(snapshot.blocks_cursor);
+        if !snapshot.blocks.is_empty() {
+            event["blocks"] = Value::Array(snapshot.blocks.iter().map(block_json).collect());
+        }
+    }
     send_value(sink, event).await?;
 
     let state = feed.state();
@@ -752,22 +818,71 @@ async fn subscribe_one(
             changes,
             feed,
             cursor: snapshot.cursor,
+            blocks_cursor: snapshot.blocks_cursor,
             state,
         },
     );
     Ok(())
 }
 
+/// 把与行平行的可选元数据挂到帧上；全为默认/空时整个字段省略，旧客户端无感。
+fn attach_line_metadata(
+    event: &mut Value,
+    runs: &[Option<Vec<StyleRun>>],
+    line_blocks: &[Option<u64>],
+) {
+    if runs.iter().any(Option::is_some) {
+        event["runs"] = Value::Array(
+            runs.iter()
+                .map(|runs| match runs {
+                    Some(runs) => serde_json::to_value(runs).unwrap_or(Value::Null),
+                    None => Value::Null,
+                })
+                .collect(),
+        );
+    }
+    if line_blocks.iter().any(Option::is_some) {
+        event["line_blocks"] = json!(line_blocks);
+    }
+}
+
+fn block_json(block: &FeedBlock) -> Value {
+    let mut value = json!({
+        "id": block.id,
+        "command": block.command,
+        "start_seq": block.start_seq,
+        "started_ms": block.started_ms,
+        "status": block.status,
+        "revision": block.revision,
+    });
+    if let Some(pwd) = &block.pwd {
+        value["pwd"] = json!(pwd);
+    }
+    if let Some(end_seq) = block.end_seq {
+        value["end_seq"] = json!(end_seq);
+    }
+    if let Some(duration_ms) = block.duration_ms {
+        value["duration_ms"] = json!(duration_ms);
+    }
+    if let Some(exit_code) = block.exit_code {
+        value["exit_code"] = json!(exit_code);
+    }
+    value
+}
+
 /// 读取并下发一个终端自上次以来的增量。
 async fn send_delta(sink: &mut WsSink, subscription: &mut Subscription) -> Result<(), ()> {
     let info = subscription.feed.info();
-    let delta = subscription.feed.delta_since(subscription.cursor);
+    let delta = subscription
+        .feed
+        .delta_since(subscription.cursor, subscription.blocks_cursor);
     let state = subscription.feed.state();
     if state != subscription.state {
         send_state(sink, &info, &state).await?;
         subscription.state = state;
     }
-    if delta.lines.is_empty() {
+    if delta.lines.is_empty() && delta.blocks.is_empty() {
+        subscription.blocks_cursor = delta.blocks_cursor;
         return Ok(());
     }
     let mut event = json!({
@@ -781,8 +896,14 @@ async fn send_delta(sink: &mut WsSink, subscription: &mut Subscription) -> Resul
     if delta.partial {
         event["partial"] = Value::Bool(true);
     }
+    attach_line_metadata(&mut event, &delta.runs, &delta.line_blocks);
+    if !delta.blocks.is_empty() {
+        event["blocks"] = Value::Array(delta.blocks.iter().map(block_json).collect());
+        event["blocks_cursor"] = json!(delta.blocks_cursor);
+    }
     send_value(sink, event).await?;
     subscription.cursor = delta.cursor;
+    subscription.blocks_cursor = delta.blocks_cursor;
     Ok(())
 }
 
@@ -827,239 +948,8 @@ async fn send_value(sink: &mut WsSink, value: Value) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
-/// 内联观察页：无外部资源、无构建链。只渲染文本，不接受输入。
-const INDEX_HTML: &str = r#"<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ssh-bridge 观察页</title>
-<style>
-  :root { color-scheme: dark; }
-  * { box-sizing: border-box; }
-  body { margin: 0; font: 13px/1.45 ui-monospace, SFMono-Regular, Consolas, monospace;
-         background: #111318; color: #d7dae0; height: 100vh; display: flex; flex-direction: column; }
-  header { padding: 8px 12px; border-bottom: 1px solid #2a2e37; display: flex; gap: 12px;
-           align-items: center; font-family: system-ui, sans-serif; }
-  header h1 { font-size: 14px; margin: 0; font-weight: 600; }
-  #status { color: #8d93a1; font-size: 12px; }
-  #status.online { color: #57c98a; }
-  #tabs { display: flex; gap: 2px; padding: 6px 8px 0; overflow-x: auto; flex-wrap: wrap;
-          border-bottom: 1px solid #2a2e37; }
-  .tab { padding: 5px 10px; border: 1px solid #2a2e37; border-bottom: none; border-radius: 5px 5px 0 0;
-         background: #181b22; color: #aeb4c0; cursor: pointer; white-space: nowrap; }
-  .tab.active { background: #222733; color: #fff; }
-  .tab .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
-              background: #57c98a; margin-right: 6px; vertical-align: 1px; }
-  .tab.running .dot { background: #e3b341; }
-  .tabwrap { display: inline-flex; align-items: stretch; }
-  .tabwrap .tab { border-radius: 5px 0 0 0; }
-  .tabwrap .lock { padding: 5px 8px; border: 1px solid #2a2e37; border-bottom: none; border-left: none;
-                   border-radius: 0 5px 0 0; background: #181b22; color: #8d93a1;
-                   cursor: pointer; font-size: 11px; white-space: nowrap; }
-  .tabwrap .lock:hover { color: #d7dae0; }
-  .tabwrap.locked .tab { color: #ffb86b; border-color: #6b4a1f; }
-  .tabwrap.locked .lock { color: #111318; background: #ffb86b; border-color: #6b4a1f; }
-  .tabwrap.locked .dot { background: #ffb86b; }
-  #hint { margin-left: auto; color: #8d93a1; font-size: 12px; font-family: system-ui, sans-serif; }
-  #empty { padding: 20px; color: #8d93a1; font-family: system-ui, sans-serif; }
-  main { flex: 1; min-height: 0; }
-  pre { margin: 0; padding: 10px 12px; white-space: pre-wrap; word-break: break-word;
-        overflow: auto; height: 100%; }
-</style>
-</head>
-<body>
-<header>
-  <h1>ssh-bridge 观察页</h1>
-  <span id="status">连接中…</span>
-  <span id="hint"></span>
-</header>
-<nav id="tabs"></nav>
-<div id="empty">等待终端…</div>
-<main><pre id="screen" hidden></pre></main>
-<script>
-(() => {
-  "use strict";
-  const tabsEl = document.getElementById("tabs");
-  const screenEl = document.getElementById("screen");
-  const emptyEl = document.getElementById("empty");
-  const statusEl = document.getElementById("status");
-  const hintEl = document.getElementById("hint");
-  const terminals = new Map(); // key -> {info, lines, partial, tab, lock, wrap}
-  let active = null;
-  let socket = null;
-
-  const keyOf = (t) => `${t.host}\u0000${t.terminal}`;
-  const labelOf = (t) => (t.label ? `${t.label} (${t.terminal})` : t.terminal) + " · " + t.host;
-  const stateOf = (terminal) => terminal.info.state || "IDLE";
-  const isLocked = (terminal) => stateOf(terminal) === "LOCKED_BY_HUMAN";
-
-  function send(command) {
-    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(command));
-  }
-
-  function toggleTakeover(terminal) {
-    send({
-      type: isLocked(terminal) ? "release" : "takeover",
-      host: terminal.info.host,
-      terminal: terminal.info.terminal,
-    });
-  }
-
-  function sendInput(terminal, data) {
-    if (!isLocked(terminal) || !data) return;
-    send({
-      type: "input",
-      host: terminal.info.host,
-      terminal: terminal.info.terminal,
-      data,
-    });
-  }
-
-  function ensureTerminal(info) {
-    const key = keyOf(info);
-    let terminal = terminals.get(key);
-    if (!terminal) {
-      const wrap = document.createElement("span");
-      wrap.className = "tabwrap";
-      const tab = document.createElement("button");
-      tab.className = "tab";
-      tab.addEventListener("click", () => { active = key; render(); });
-      const lock = document.createElement("button");
-      lock.className = "lock";
-      lock.title = "接管该终端：接管后模型的指令会被拒绝，键盘输入直通";
-      lock.addEventListener("click", (event) => {
-        event.stopPropagation();
-        active = key;
-        toggleTakeover(terminal);
-      });
-      wrap.appendChild(tab);
-      wrap.appendChild(lock);
-      terminal = { info, lines: [], partial: null, tab, lock, wrap };
-      terminals.set(key, terminal);
-      tabsEl.appendChild(wrap);
-      if (active === null) active = key;
-    } else {
-      terminal.info = Object.assign(terminal.info, info);
-    }
-    terminal.tab.textContent = "";
-    const dot = document.createElement("span");
-    dot.className = "dot";
-    terminal.tab.appendChild(dot);
-    terminal.tab.appendChild(document.createTextNode(labelOf(terminal.info)));
-    return terminal;
-  }
-
-  function render() {
-    for (const [key, terminal] of terminals) {
-      const locked = isLocked(terminal);
-      terminal.tab.classList.toggle("active", key === active);
-      terminal.tab.classList.toggle("running", !locked && terminal.info.state === "RUNNING");
-      terminal.wrap.classList.toggle("locked", locked);
-      terminal.lock.textContent = locked ? "交还" : "接管";
-    }
-    const terminal = active === null ? null : terminals.get(active);
-    hintEl.textContent = terminal && isLocked(terminal) ? "已接管：键盘输入直通该终端" : "";
-    if (!terminal) {
-      screenEl.hidden = true;
-      emptyEl.hidden = false;
-      if (terminals.size > 0) emptyEl.textContent = "选择一个终端";
-      else emptyEl.textContent = "等待终端…";
-      return;
-    }
-    emptyEl.hidden = true;
-    screenEl.hidden = false;
-    const nearBottom = screenEl.scrollHeight - screenEl.scrollTop - screenEl.clientHeight < 40;
-    let text = terminal.lines.join("\n");
-    if (terminal.partial !== null) text += (text.length ? "\n" : "") + terminal.partial;
-    screenEl.textContent = text;
-    if (nearBottom) screenEl.scrollTop = screenEl.scrollHeight;
-  }
-
-  // 只有被接管的终端接受键盘：可打印字符、Enter / Tab / Backspace / Escape 与 Ctrl+C。
-  // 输入原样写入当前命令的 stdin（没有 PTY，Ctrl+C 只是一段字节）。
-  document.addEventListener("keydown", (event) => {
-    const terminal = active === null ? null : terminals.get(active);
-    if (!terminal || !isLocked(terminal) || event.isComposing) return;
-    const special = { Enter: "\n", Tab: "\t", Backspace: "\u007f", Escape: "\u001b" };
-    let data = null;
-    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "c") {
-      data = "\u0003";
-    } else if (!event.ctrlKey && !event.altKey && !event.metaKey) {
-      if (Object.prototype.hasOwnProperty.call(special, event.key)) data = special[event.key];
-      else if (event.key.length === 1) data = event.key;
-    }
-    if (data === null) return;
-    event.preventDefault();
-    sendInput(terminal, data);
-  });
-
-  function applySnapshot(event) {
-    const terminal = ensureTerminal({ host: event.host, terminal: event.terminal });
-    terminal.lines = Array.isArray(event.lines) ? event.lines.slice() : [];
-    terminal.partial = event.partial ? (terminal.lines.pop() ?? "") : null;
-    render();
-  }
-
-  function applyLines(event) {
-    const terminal = ensureTerminal({ host: event.host, terminal: event.terminal });
-    const lines = Array.isArray(event.lines) ? event.lines : [];
-    for (let i = 0; i < lines.length; i += 1) {
-      const isPartial = event.partial === true && i === lines.length - 1;
-      if (isPartial) {
-        terminal.partial = lines[i];
-      } else {
-        terminal.lines.push(lines[i]);
-        terminal.partial = null;
-      }
-    }
-    render();
-  }
-
-  function connect() {
-    const protocol = location.protocol === "https:" ? "wss" : "ws";
-    socket = new WebSocket(`${protocol}://${location.host}/ws`);
-    socket.addEventListener("open", () => {
-      statusEl.textContent = "已连接";
-      statusEl.classList.add("online");
-      socket.send(JSON.stringify({ type: "subscribe" }));
-    });
-    socket.addEventListener("message", (message) => {
-      let event;
-      try { event = JSON.parse(message.data); } catch { return; }
-      if (!event || typeof event.type !== "string") return;
-      if (event.type === "terminals") {
-        for (const info of event.list || []) {
-          const terminal = ensureTerminal(info);
-          terminal.info.state = info.state;
-        }
-        render();
-      } else if (event.type === "snapshot") {
-        applySnapshot(event);
-      } else if (event.type === "lines") {
-        applyLines(event);
-      } else if (event.type === "state") {
-        const terminal = ensureTerminal({ host: event.host, terminal: event.terminal, state: event.state });
-        terminal.info.state = event.state;
-        render();
-      } else if (event.type === "error") {
-        statusEl.textContent = `错误：${event.message}`;
-      }
-    });
-    socket.addEventListener("close", () => {
-      statusEl.textContent = "连接断开，2 秒后重连…";
-      statusEl.classList.remove("online");
-      setTimeout(connect, 2000);
-    });
-    socket.addEventListener("error", () => socket.close());
-  }
-
-  connect();
-})();
-</script>
-</body>
-</html>
-"#;
+/// 内联观察页：无外部资源、无构建链；HTML/CSS/JS 编译进二进制，随 `GET /` 返回。
+const INDEX_HTML: &str = include_str!("web_page.html");
 
 #[cfg(test)]
 mod tests {

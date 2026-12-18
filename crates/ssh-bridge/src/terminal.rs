@@ -36,11 +36,12 @@ use zeroize::Zeroizing;
 use crate::config::Target;
 use crate::credentials::Secret;
 use crate::error::ToolError;
-use crate::screen::ScreenBuffer;
+use crate::screen::{ScreenBuffer, ScreenLines, StreamSource};
 use crate::scrollback::{ScrollbackSettings, SpillWriter};
 use crate::ssh::{ConnectionGuard, ConnectionKind, SshPool, TerminalChannel};
 use crate::web::{
-    FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, SNAPSHOT_MAX_BYTES, TerminalFeed,
+    FeedBlock, FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, SNAPSHOT_MAX_BYTES,
+    TerminalFeed,
 };
 
 /// 每台主机的默认终端 id；省略 `terminal` 时命令落在这里。
@@ -52,6 +53,8 @@ pub const LOCKED_BY_HUMAN_STATE: &str = "LOCKED_BY_HUMAN";
 pub const MAX_TIMEOUT_MS: u64 = 5_000;
 /// 单次调用最多回给模型的输出字节数；超出只截断并回报真实总量。
 pub const MAX_STREAM_BYTES: usize = 256 * 1024;
+/// 观察页保留的已结束命令段数量上限；运行中的段始终保留。
+const MAX_RETAINED_BLOCKS: usize = 256;
 /// 读屏省略 `lines` 时返回的末尾行数。
 pub const DEFAULT_SCREEN_LINES: usize = 100;
 /// 读屏单次可请求的行数上限；更大值只截断不拒绝。
@@ -854,6 +857,52 @@ impl PromptScanner {
     }
 }
 
+/// 命令段状态（对应观察协议里的 `status`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockStatus {
+    Running,
+    Ok,
+    Failed,
+    Incomplete,
+}
+
+impl BlockStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// 一次命令执行在观察页里的元数据；与屏幕行分开保存，最多保留最近 256 个已结束段。
+#[derive(Debug, Clone)]
+struct CommandBlock {
+    id: u64,
+    command: String,
+    pwd: Option<String>,
+    start_seq: u64,
+    end_seq: Option<u64>,
+    started_ms: u64,
+    started_at: std::time::Instant,
+    duration_ms: Option<u64>,
+    exit_code: Option<i32>,
+    status: BlockStatus,
+    /// 全局单调修订号；观察页按游标增量取新建或更新的段。
+    revision: u64,
+    /// 命令真正写入远端通道后才对外可见；发送失败不留下幽灵段。
+    visible: bool,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 读任务共享给执行侧的状态。
 struct Shared {
     stdout: OutputBuffer,
@@ -875,6 +924,11 @@ struct Shared {
     /// 当前在飞命令的原文；sudo 注入只对它含 `sudo` 的命令生效，
     /// 避免命令自己的输出碰巧打印提示时被写入口令。
     current_command: Option<String>,
+    /// 观察页的命令段表（按 id 升序）与当前运行中的段 id。
+    blocks: VecDeque<CommandBlock>,
+    next_block_id: u64,
+    block_revision: u64,
+    active_block: Option<u64>,
     /// 最近一次收到远端输出的时刻；`kind=idle` 用它判定静默窗口。
     last_activity: Option<std::time::Instant>,
     /// 新增屏幕行或状态变化时唤醒等待者；单等待者，`notify_one` 足够。
@@ -912,10 +966,168 @@ impl Shared {
             death_reason: None,
             active_nonce: None,
             current_command: None,
+            blocks: VecDeque::new(),
+            next_block_id: 0,
+            block_revision: 0,
+            active_block: None,
             last_activity: None,
             notify: Arc::new(Notify::new()),
             revision,
         }
+    }
+
+    /// 预登记一个命令段（尚不可见，防止读任务在写入返回前先收到哨兵）。
+    fn prepare_block(&mut self, command: &str, start_seq: u64, pwd: Option<String>) -> u64 {
+        self.next_block_id += 1;
+        let id = self.next_block_id;
+        self.blocks.push_back(CommandBlock {
+            id,
+            command: command.to_string(),
+            pwd,
+            start_seq,
+            end_seq: None,
+            started_ms: now_epoch_ms(),
+            started_at: std::time::Instant::now(),
+            duration_ms: None,
+            exit_code: None,
+            status: BlockStatus::Running,
+            revision: 0,
+            visible: false,
+        });
+        self.active_block = Some(id);
+        id
+    }
+
+    /// 命令已写入远端通道：命令段对外可见并推进修订号。
+    fn commit_block(&mut self, id: u64) {
+        self.block_revision += 1;
+        let revision = self.block_revision;
+        if let Some(block) = self.blocks.iter_mut().rev().find(|block| block.id == id) {
+            block.visible = true;
+            block.revision = revision;
+        }
+        self.bump();
+    }
+
+    /// 命令没发出去：丢弃尚未可见的命令段。
+    fn abort_block(&mut self, id: u64) {
+        if self.active_block == Some(id) {
+            self.active_block = None;
+        }
+        self.blocks
+            .retain(|block| !(block.id == id && !block.visible));
+    }
+
+    /// 哨兵帧到达：命令结束，记录退出码、耗时与结束行号。
+    fn finish_block(&mut self, exit_code: Option<i32>) {
+        let Some(id) = self.active_block.take() else {
+            return;
+        };
+        let end_seq = self.screen.total_lines();
+        self.block_revision += 1;
+        let revision = self.block_revision;
+        if let Some(block) = self.blocks.iter_mut().rev().find(|block| block.id == id) {
+            block.end_seq = Some(end_seq);
+            block.exit_code = exit_code;
+            block.duration_ms = Some(block.started_at.elapsed().as_millis() as u64);
+            block.status = if exit_code == Some(0) {
+                BlockStatus::Ok
+            } else {
+                BlockStatus::Failed
+            };
+            block.revision = revision;
+        }
+        self.evict_blocks();
+    }
+
+    /// 终端关闭或断线时命令仍未结束：标为未完成，不再等退出码。
+    fn incomplete_block(&mut self) {
+        let Some(id) = self.active_block.take() else {
+            return;
+        };
+        let end_seq = self.screen.total_lines();
+        self.block_revision += 1;
+        let revision = self.block_revision;
+        if let Some(block) = self.blocks.iter_mut().rev().find(|block| block.id == id) {
+            block.end_seq = Some(end_seq);
+            block.duration_ms = Some(block.started_at.elapsed().as_millis() as u64);
+            block.status = BlockStatus::Incomplete;
+            block.revision = revision;
+        }
+        self.evict_blocks();
+    }
+
+    fn evict_blocks(&mut self) {
+        let finished = self
+            .blocks
+            .iter()
+            .filter(|block| block.status != BlockStatus::Running)
+            .count();
+        if finished <= MAX_RETAINED_BLOCKS {
+            return;
+        }
+        let mut excess = finished - MAX_RETAINED_BLOCKS;
+        self.blocks.retain(|block| {
+            if excess > 0 && block.status != BlockStatus::Running {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// 某一行序号归属的可见命令段；没有对应命令段时为 None。
+    fn block_for_seq(&self, seq: u64) -> Option<u64> {
+        self.blocks
+            .iter()
+            .rev()
+            .find(|block| {
+                block.visible && seq > block.start_seq && block.end_seq.is_none_or(|end| seq <= end)
+            })
+            .map(|block| block.id)
+    }
+
+    /// 快照可见命令段：运行中的段，以及仍有行落在本次快照窗口里的已结束段。
+    ///
+    /// `first_seq` 是快照实际返回的最旧行号；屏幕没有任何行时为 None，此时只保留
+    /// 位于屏幕末尾的零输出已结束段（清屏后不把整屏旧段头带回）。
+    fn visible_blocks(&self, first_seq: Option<u64>, total_lines: u64) -> Vec<CommandBlock> {
+        self.blocks
+            .iter()
+            .filter(|block| {
+                if !block.visible {
+                    return false;
+                }
+                if block.status == BlockStatus::Running {
+                    return true;
+                }
+                let end = block.end_seq.unwrap_or(block.start_seq);
+                match first_seq {
+                    Some(first) if end > block.start_seq => end >= first,
+                    Some(first) => block.start_seq >= first.saturating_sub(1),
+                    None => end == block.start_seq && block.start_seq == total_lines,
+                }
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 存在尚未对外可见的命令段（写入握手期间）时返回它的起始行号。
+    fn pending_block_limit(&self) -> Option<u64> {
+        self.blocks
+            .iter()
+            .find(|block| !block.visible)
+            .map(|block| block.start_seq)
+    }
+
+    /// 修订号大于 `cursor` 的可见命令段（新建或状态更新），按 id 升序。
+    fn blocks_since(&self, cursor: u64) -> Vec<CommandBlock> {
+        self.blocks
+            .iter()
+            .filter(|block| block.visible && block.revision > cursor)
+            .cloned()
+            .collect()
     }
 
     /// 两个流合计的落盘失败次数。
@@ -1202,6 +1414,8 @@ impl Terminal {
             shared.state = TerminalState::Idle;
             shared.active_nonce = None;
             shared.current_command = None;
+            shared.active_block = None;
+            shared.blocks.retain(|block| block.visible);
             shared.bump();
         }
         self.close_input().await;
@@ -1469,13 +1683,18 @@ kill -INT -- -\"$g\"",
         let fifo_path = self.fifo.fifo();
         let fifo = sink.is_some().then_some(fifo_path.as_str());
         let payload = command_payload(command, &nonce, fifo);
-        let (start_out, start_err) = {
+        let (start_out, start_err, start_seq, start_pwd) = {
             let mut shared = lock_shared(&self.shared);
             shared.state = TerminalState::Running;
             shared.active_nonce = Some(nonce.clone());
             shared.current_command = Some(command.to_string());
             shared.bump();
-            (shared.stdout.next_seq(), shared.stderr.next_seq())
+            (
+                shared.stdout.next_seq(),
+                shared.stderr.next_seq(),
+                shared.screen.total_lines(),
+                shared.pwd.clone(),
+            )
         };
         *self.input_slot().lock().await = sink.map(Arc::new);
 
@@ -1486,13 +1705,20 @@ kill -INT -- -\"$g\"",
                 self.id
             ))));
         };
+        // 命令段在写入前预登记（对外不可见），避免读任务抢在写入返回前收到哨兵。
+        let block_id = {
+            let mut shared = lock_shared(&self.shared);
+            shared.prepare_block(command, start_seq, start_pwd)
+        };
         if let Err(error) = writer.data_bytes(payload).await {
-            // 写失败说明命令没有进入连接，重连后重放不会造成重复副作用。
+            // 写失败说明命令没有进入连接，重连后重放不会造成重复副作用；丢掉未可见的段。
+            lock_shared(&self.shared).abort_block(block_id);
             self.reset_after_unsent().await;
             return Err(ExecError::NotSent(
                 self.lost_error(format!("向终端 {} 写入命令失败：{error}", self.id)),
             ));
         }
+        lock_shared(&self.shared).commit_block(block_id);
 
         let deadline = tokio::time::Instant::now() + timeout;
         let waited = wait_for_frame(&mut core, &nonce, deadline)
@@ -1699,6 +1925,7 @@ kill -INT -- -\"$g\"",
         // 先让可能在等待的 `terminal_wait` 看到终止并退出，而不是等到自己的超时。
         {
             let mut shared = lock_shared(&self.shared);
+            shared.incomplete_block();
             shared.alive = false;
             shared.death_reason = Some("终端已关闭".to_string());
             shared.notify.notify_one();
@@ -1723,6 +1950,7 @@ kill -INT -- -\"$g\"",
         self.close_input().await;
         {
             let mut shared = lock_shared(&self.shared);
+            shared.incomplete_block();
             shared.alive = false;
             shared.death_reason = Some("终端已停止".to_string());
             shared.state = TerminalState::Idle;
@@ -1800,36 +2028,98 @@ impl TerminalFeed for ObserverFeed {
 
     fn snapshot(&self, max_lines: usize) -> FeedSnapshot {
         let shared = lock_shared(&self.shared);
-        let page = shared
+        let mut page = shared
             .screen
             .snapshot_lines(None, max_lines, SNAPSHOT_MAX_BYTES);
+        if let Some(limit) = shared.pending_block_limit() {
+            clip_lines_to_limit(&mut page, limit, limit);
+        }
         // 观察协议里的 cursor 只数「已结束的行」；未结束的当前行靠 partial 标记覆盖。
         let cursor = if page.partial {
             page.cursor.saturating_sub(1)
         } else {
             page.cursor
         };
+        let line_blocks = page
+            .seqs
+            .iter()
+            .map(|seq| shared.block_for_seq(*seq))
+            .collect();
+        let blocks = shared
+            .visible_blocks(page.seqs.first().copied(), page.total_lines)
+            .into_iter()
+            .map(feed_block)
+            .collect();
         FeedSnapshot {
             cursor,
             total_lines: page.total_lines,
             lines: page.lines,
             partial: page.partial,
+            runs: page.runs,
+            line_blocks,
+            blocks,
+            blocks_cursor: shared.block_revision,
         }
     }
 
-    fn delta_since(&self, cursor: u64) -> FeedDelta {
+    fn delta_since(&self, cursor: u64, blocks_cursor: u64) -> FeedDelta {
         let shared = lock_shared(&self.shared);
-        let page = shared.screen.delta_lines(cursor);
+        let mut page = shared.screen.delta_lines(cursor);
+        if let Some(limit) = shared.pending_block_limit() {
+            clip_lines_to_limit(&mut page, limit, cursor);
+        }
+        let line_blocks = page
+            .seqs
+            .iter()
+            .map(|seq| shared.block_for_seq(*seq))
+            .collect();
+        let blocks = shared
+            .blocks_since(blocks_cursor)
+            .into_iter()
+            .map(feed_block)
+            .collect();
         FeedDelta {
             cursor: page.cursor,
             total_lines: page.total_lines,
             lines: page.lines,
             partial: page.partial,
+            runs: page.runs,
+            line_blocks,
+            blocks,
+            blocks_cursor: shared.block_revision,
         }
     }
 
     fn changes(&self) -> watch::Receiver<u64> {
         lock_shared(&self.shared).revision.subscribe()
+    }
+}
+
+/// 写入握手期间扣住尚未可见命令段产生的行；commit_block 的 bump 会触发补发。
+fn clip_lines_to_limit(page: &mut ScreenLines, limit: u64, fallback_cursor: u64) {
+    let keep = page.seqs.iter().take_while(|seq| **seq <= limit).count();
+    if keep == page.seqs.len() {
+        return;
+    }
+    page.seqs.truncate(keep);
+    page.lines.truncate(keep);
+    page.runs.truncate(keep);
+    page.partial = false;
+    page.cursor = page.seqs.last().copied().unwrap_or(fallback_cursor);
+}
+
+fn feed_block(block: CommandBlock) -> FeedBlock {
+    FeedBlock {
+        id: block.id,
+        command: block.command,
+        pwd: block.pwd,
+        start_seq: block.start_seq,
+        end_seq: block.end_seq,
+        started_ms: block.started_ms,
+        duration_ms: block.duration_ms,
+        exit_code: block.exit_code,
+        status: block.status.as_str(),
+        revision: block.revision,
     }
 }
 
@@ -2011,7 +2301,9 @@ async fn reader_loop(
                     let mut shared = lock_shared(&shared);
                     if !data.is_empty() {
                         shared.stderr.push_bytes(data.as_ref());
-                        shared.screen.push_bytes(data.as_ref());
+                        shared
+                            .screen
+                            .push_bytes_from(data.as_ref(), StreamSource::Stderr);
                         shared.touch();
                     }
                     shared
@@ -2047,6 +2339,7 @@ async fn reader_loop(
             shared.screen.push_bytes(&pending);
             pending.clear();
         }
+        shared.incomplete_block();
         shared.alive = false;
         shared.state = TerminalState::Idle;
         if let Some(status) = exit_status {
@@ -2157,6 +2450,7 @@ fn feed_stdout(
         shared.stderr.flush_partial();
         shared.pwd = Some(frame.pwd);
         shared.last_exit_code = frame.exit_code;
+        shared.finish_block(frame.exit_code);
         shared.state = TerminalState::Idle;
         shared.bump();
         events.push(ReaderEvent::Frame { nonce: frame.nonce });
@@ -2665,13 +2959,13 @@ mod tests {
         assert_eq!(snapshot.lines, ["a", "b", "c"]);
         assert!(snapshot.partial);
 
-        let delta = feed.delta_since(2);
+        let delta = feed.delta_since(2, 0);
         assert_eq!(delta.cursor, 2, "只有未结束的当前行时 cursor 不前进");
         assert_eq!(delta.lines, ["c"]);
         assert!(delta.partial);
 
         lock_shared(&shared).screen.push_bytes(b"\nd\n");
-        let delta = feed.delta_since(2);
+        let delta = feed.delta_since(2, 0);
         assert_eq!(delta.cursor, 4);
         assert_eq!(delta.lines, ["c", "d"], "补发完成后的 c 与新的 d");
         assert!(!delta.partial);
@@ -2740,5 +3034,244 @@ mod tests {
         lock_shared(&shared).alive = false;
         let error = feed.takeover().expect_err("远端 shell 已退出时不能接管");
         assert!(error.contains("不可用"), "{error}");
+    }
+
+    #[test]
+    fn command_blocks_track_lifecycle_and_line_membership() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("echo hi", start, Some("/tmp".to_string()));
+            assert!(state.blocks_since(0).is_empty(), "写入成功前不可见");
+            state.commit_block(id);
+            state.screen.push_bytes(b"hi\n");
+        }
+        let snapshot = feed.snapshot(100);
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert_eq!(snapshot.blocks[0].status, "running");
+        assert_eq!(snapshot.blocks[0].command, "echo hi");
+        assert_eq!(snapshot.blocks[0].pwd.as_deref(), Some("/tmp"));
+        assert_eq!(snapshot.line_blocks, vec![Some(1)]);
+        assert!(snapshot.blocks_cursor > 0);
+
+        {
+            let mut state = lock_shared(&shared);
+            state.finish_block(Some(7));
+        }
+        let delta = feed.delta_since(snapshot.cursor, snapshot.blocks_cursor);
+        assert_eq!(delta.blocks.len(), 1);
+        assert_eq!(delta.blocks[0].status, "failed");
+        assert_eq!(delta.blocks[0].exit_code, Some(7));
+        assert_eq!(delta.blocks[0].end_seq, Some(1));
+        assert!(delta.blocks[0].duration_ms.is_some());
+        assert!(delta.lines.is_empty(), "哨兵帧不产生可见行");
+
+        let repeat = feed.delta_since(snapshot.cursor, delta.blocks_cursor);
+        assert!(repeat.blocks.is_empty(), "同一段游标不重复下发");
+    }
+
+    #[test]
+    fn incomplete_block_marks_terminal_close_and_timeout_keeps_running() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("sleep 10", start, None);
+            state.commit_block(id);
+        }
+        // 模型侧超时只是不再等待，不调用 finish_block：段仍是 running。
+        let snapshot = feed.snapshot(100);
+        assert_eq!(snapshot.blocks[0].status, "running");
+        {
+            let mut state = lock_shared(&shared);
+            state.incomplete_block();
+        }
+        let delta = feed.delta_since(snapshot.cursor, snapshot.blocks_cursor);
+        let updated = delta.blocks.last().expect("应下发更新后的命令段");
+        assert_eq!(updated.status, "incomplete");
+        assert!(updated.exit_code.is_none());
+    }
+
+    #[test]
+    fn aborted_block_leaves_no_ghost_and_blocks_are_bounded() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        {
+            let mut state = lock_shared(&shared);
+            let id = state.prepare_block("never sent", 0, None);
+            state.abort_block(id);
+            assert!(state.blocks.is_empty());
+            assert!(state.blocks_since(0).is_empty());
+        }
+        for index in 0..(MAX_RETAINED_BLOCKS + 5) {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block(&format!("cmd {index}"), start, None);
+            state.commit_block(id);
+            state.finish_block(Some(0));
+        }
+        let feed = test_feed(&shared);
+        let snapshot = feed.snapshot(100);
+        assert_eq!(snapshot.blocks.len(), MAX_RETAINED_BLOCKS);
+        assert_eq!(snapshot.blocks[0].command, "cmd 5");
+    }
+
+    #[test]
+    fn hidden_block_withholds_its_lines_until_commit() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        lock_shared(&shared).screen.push_bytes(b"before\n");
+        let id = {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("echo race", start, None);
+            // 模拟读任务抢在 commit_block 前收到输出与哨兵。
+            state.screen.push_bytes(b"early\n");
+            state.finish_block(Some(0));
+            id
+        };
+        let before = feed.snapshot(100);
+        assert_eq!(before.lines, ["before"], "不可见段产生的行必须扣住");
+        assert_eq!(before.line_blocks, vec![None]);
+        assert!(before.blocks.is_empty());
+        assert_eq!(before.cursor, 1);
+        lock_shared(&shared).commit_block(id);
+        // 已订阅客户端从提交前的游标继续取增量：被扣住的行与命令段一起补发。
+        let delta = feed.delta_since(before.cursor, before.blocks_cursor);
+        assert_eq!(delta.lines, ["early"]);
+        assert_eq!(delta.line_blocks, vec![Some(1)]);
+        assert_eq!(delta.blocks.len(), 1);
+        assert_eq!(delta.blocks[0].status, "ok");
+        // 提交后的新快照能看到完整行。
+        let after = feed.snapshot(100);
+        assert_eq!(after.lines, ["before", "early"]);
+        assert_eq!(after.line_blocks, vec![None, Some(1)]);
+    }
+
+    #[test]
+    fn delta_carries_lines_runs_and_blocks_aligned() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        let initial = feed.snapshot(100);
+        let id = {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("echo style", start, None);
+            state.commit_block(id);
+            id
+        };
+        assert_eq!(id, 1);
+        {
+            let mut state = lock_shared(&shared);
+            state.screen.push_bytes(b"ok ");
+            state.screen.push_bytes_from(b"bad\n", StreamSource::Stderr);
+            state.finish_block(Some(0));
+        }
+        let delta = feed.delta_since(initial.cursor, initial.blocks_cursor);
+        assert_eq!(delta.lines, ["ok bad"]);
+        assert_eq!(delta.line_blocks, vec![Some(1)]);
+        assert_eq!(delta.blocks.len(), 1);
+        assert_eq!(delta.blocks[0].status, "ok");
+        let runs = delta.runs[0].as_ref().expect("stderr 行必须带 runs");
+        assert_eq!(runs.iter().map(|run| run.len).sum::<usize>(), 6);
+        assert!(runs.iter().any(|run| run.src == StreamSource::Stderr));
+    }
+
+    #[test]
+    fn timeout_keeps_running_until_a_late_sentinel_updates_the_block() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        let id = {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("sleep 10", start, None);
+            state.commit_block(id);
+            id
+        };
+        // 模型侧超时只返回 timed_out，不调用 finish_block，段仍是 running。
+        let running = feed.snapshot(100);
+        assert_eq!(running.blocks[0].status, "running");
+        // 哨兵晚到：段在同一修订游标之后更新为成功。
+        lock_shared(&shared).finish_block(Some(0));
+        let delta = feed.delta_since(running.cursor, running.blocks_cursor);
+        let updated = delta
+            .blocks
+            .iter()
+            .find(|block| block.id == id)
+            .expect("应下发更新后的命令段");
+        assert_eq!(updated.status, "ok");
+        assert_eq!(updated.exit_code, Some(0));
+    }
+
+    #[test]
+    fn snapshot_blocks_exclude_finished_blocks_without_visible_lines() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        // 块 1 只有一行（seq=1）；随后再输出到满缓冲，快照窗口从 seq=2 开始。
+        {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("echo old", start, None);
+            state.commit_block(id);
+            state.screen.push_bytes(b"old\n");
+            state.finish_block(Some(0));
+        }
+        {
+            let mut state = lock_shared(&shared);
+            for index in 2..=(crate::screen::MAX_SCREEN_LINES + 100) {
+                state
+                    .screen
+                    .push_bytes(format!("line {index}\n").as_bytes());
+            }
+        }
+        let snapshot = feed.snapshot(crate::screen::MAX_SCREEN_LINES);
+        assert_eq!(
+            snapshot.blocks.len(),
+            0,
+            "已无任何保留行的已结束段不应出现在快照里"
+        );
+        assert!(snapshot.line_blocks.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn clear_screen_drops_finished_blocks_from_snapshot_but_keeps_running() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let a = state.prepare_block("echo old", start, None);
+            state.commit_block(a);
+            state.screen.push_bytes(b"old\n");
+            state.finish_block(Some(0));
+            let start = state.screen.total_lines();
+            let b = state.prepare_block("sleep 5", start, None);
+            state.commit_block(b);
+            state.screen.push_bytes(b"\x1b[2J");
+        }
+        let snapshot = feed.snapshot(100);
+        assert!(snapshot.lines.is_empty());
+        assert_eq!(snapshot.blocks.len(), 1);
+        assert_eq!(snapshot.blocks[0].status, "running");
+    }
+
+    #[test]
+    fn lines_before_the_first_block_have_no_block_id() {
+        let shared = Arc::new(StdMutex::new(Shared::new()));
+        let feed = test_feed(&shared);
+        lock_shared(&shared).screen.push_bytes(b"before\n");
+        {
+            let mut state = lock_shared(&shared);
+            let start = state.screen.total_lines();
+            let id = state.prepare_block("echo after", start, None);
+            state.commit_block(id);
+            state.screen.push_bytes(b"after\n");
+            state.finish_block(Some(0));
+        }
+        let snapshot = feed.snapshot(100);
+        assert_eq!(snapshot.lines, ["before", "after"]);
+        assert_eq!(snapshot.line_blocks, vec![None, Some(1)]);
     }
 }

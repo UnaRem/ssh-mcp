@@ -9,8 +9,8 @@ use std::sync::{Mutex, MutexGuard};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use ssh_bridge::web::{
-    FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, TerminalFeed, WebConfig,
-    WebServer, start,
+    Color, FeedBlock, FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, StreamSource,
+    StyleRun, TerminalFeed, WebConfig, WebServer, start,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -113,10 +113,14 @@ impl TerminalFeed for FakeFeed {
             total_lines: (committed + usize::from(partial)) as u64,
             lines,
             partial,
+            runs: Vec::new(),
+            line_blocks: Vec::new(),
+            blocks: Vec::new(),
+            blocks_cursor: 0,
         }
     }
 
-    fn delta_since(&self, cursor: u64) -> FeedDelta {
+    fn delta_since(&self, cursor: u64, _blocks_cursor: u64) -> FeedDelta {
         let inner = lock(&self.inner);
         let committed = inner.lines.len();
         let start = (cursor as usize).min(committed);
@@ -130,6 +134,10 @@ impl TerminalFeed for FakeFeed {
             total_lines: (committed + usize::from(partial)) as u64,
             lines,
             partial,
+            runs: Vec::new(),
+            line_blocks: Vec::new(),
+            blocks: Vec::new(),
+            blocks_cursor: 0,
         }
     }
 
@@ -574,5 +582,166 @@ async fn takeover_and_release_are_broadcast_and_route_human_input() {
 
     drop(a);
     drop(b);
+    server.shutdown().await;
+}
+
+/// 带样式段与命令段元数据的内存终端：验证观察协议的新可选字段与纯元数据更新帧。
+struct RichFeed {
+    info: FeedInfo,
+    updated: Mutex<bool>,
+    revision: watch::Sender<u64>,
+}
+
+impl RichFeed {
+    fn new() -> Self {
+        let (revision, _receiver) = watch::channel(0u64);
+        Self {
+            info: FeedInfo {
+                host: "u@h:1".to_string(),
+                terminal: "main".to_string(),
+                label: None,
+                is_default: true,
+            },
+            updated: Mutex::new(false),
+            revision,
+        }
+    }
+
+    fn mark_failed(&self) {
+        *lock(&self.updated) = true;
+        let next = *self.revision.borrow() + 1;
+        let _ = self.revision.send(next);
+    }
+
+    fn block(
+        status: &'static str,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        revision: u64,
+    ) -> FeedBlock {
+        FeedBlock {
+            id: 1,
+            command: "cargo test".to_string(),
+            pwd: Some("/work".to_string()),
+            start_seq: 0,
+            end_seq: Some(1),
+            started_ms: 1_000,
+            duration_ms: Some(duration_ms),
+            exit_code,
+            status,
+            revision,
+        }
+    }
+}
+
+impl TerminalFeed for RichFeed {
+    fn info(&self) -> FeedInfo {
+        self.info.clone()
+    }
+
+    fn state(&self) -> String {
+        "RUNNING".to_string()
+    }
+
+    fn snapshot(&self, _max_lines: usize) -> FeedSnapshot {
+        FeedSnapshot {
+            cursor: 1,
+            total_lines: 1,
+            lines: vec!["PASS ok".to_string()],
+            partial: false,
+            runs: vec![Some(vec![
+                StyleRun {
+                    len: 4,
+                    src: StreamSource::Stdout,
+                    fg: Some(Color::Index(2)),
+                    bg: None,
+                    underline_color: None,
+                    attrs: vec!["bold"],
+                    link: None,
+                },
+                StyleRun {
+                    len: 1,
+                    src: StreamSource::Stdout,
+                    fg: None,
+                    bg: None,
+                    underline_color: None,
+                    attrs: Vec::new(),
+                    link: None,
+                },
+                StyleRun {
+                    len: 2,
+                    src: StreamSource::Stderr,
+                    fg: None,
+                    bg: None,
+                    underline_color: None,
+                    attrs: Vec::new(),
+                    link: None,
+                },
+            ])],
+            line_blocks: vec![Some(1)],
+            blocks: vec![Self::block("ok", Some(0), 42, 2)],
+            blocks_cursor: 2,
+        }
+    }
+
+    fn delta_since(&self, cursor: u64, blocks_cursor: u64) -> FeedDelta {
+        let updated = *lock(&self.updated);
+        let mut blocks = Vec::new();
+        if updated && blocks_cursor < 3 {
+            blocks.push(Self::block("failed", Some(1), 99, 3));
+        }
+        FeedDelta {
+            cursor,
+            total_lines: 1,
+            lines: Vec::new(),
+            partial: false,
+            runs: Vec::new(),
+            line_blocks: Vec::new(),
+            blocks,
+            blocks_cursor: if updated { 3 } else { 2 },
+        }
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+}
+
+#[tokio::test]
+async fn rich_snapshot_and_block_only_updates_are_forwarded() {
+    let observer = Observer::new();
+    let feed = std::sync::Arc::new(RichFeed::new());
+    observer.register(feed.clone());
+    let server = start_server(&observer).await;
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    subscribe(&mut client, Some("main")).await;
+    let (_text, snapshot) = next_event(&mut client, "snapshot").await;
+    assert_eq!(snapshot["lines"], json!(["PASS ok"]));
+    assert_eq!(snapshot["runs"][0][0]["len"], json!(4));
+    assert_eq!(snapshot["runs"][0][0]["fg"], json!(2));
+    assert_eq!(snapshot["runs"][0][0]["attrs"], json!(["bold"]));
+    assert_eq!(snapshot["runs"][0][2]["src"], json!("err"));
+    assert_eq!(snapshot["line_blocks"], json!([1]));
+    assert_eq!(snapshot["blocks_cursor"], json!(2));
+    assert_eq!(snapshot["blocks"][0]["command"], json!("cargo test"));
+    assert_eq!(snapshot["blocks"][0]["pwd"], json!("/work"));
+    assert_eq!(snapshot["blocks"][0]["status"], json!("ok"));
+    assert_eq!(snapshot["blocks"][0]["exit_code"], json!(0));
+    next_event(&mut client, "state").await;
+
+    // 无新行的纯命令段状态更新也要推一帧，且不含与行平行的可选字段。
+    feed.mark_failed();
+    let (_text, update) = next_event(&mut client, "lines").await;
+    assert_eq!(update["lines"], json!([]));
+    assert_eq!(update["blocks_cursor"], json!(3));
+    assert_eq!(update["blocks"][0]["status"], json!("failed"));
+    assert_eq!(update["blocks"][0]["exit_code"], json!(1));
+    assert_eq!(update["blocks"][0]["duration_ms"], json!(99));
+    assert!(update.get("runs").is_none(), "没有样式段时省略 runs");
+    assert!(update.get("line_blocks").is_none());
+
+    drop(client);
     server.shutdown().await;
 }

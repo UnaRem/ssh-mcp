@@ -517,7 +517,8 @@ async fn send_prepared(
 /// 读取并下发一个终端自上次以来的变化。状态与接管状态先于输出，与观察页顺序一致。
 async fn send_delta(sink: &mut WsSink, subscription: &mut Subscription) -> Result<(), ()> {
     let info = subscription.feed.info();
-    let delta = subscription.feed.delta_since(subscription.cursor);
+    // CDP 输出保持纯文本，不消费命令段元数据；传入最大游标避免无谓复制。
+    let delta = subscription.feed.delta_since(subscription.cursor, u64::MAX);
     let state = subscription.feed.state();
     let locked = subscription.feed.locked_by_human();
     if state != subscription.state {
