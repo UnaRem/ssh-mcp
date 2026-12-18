@@ -135,9 +135,10 @@ allow_sudo_injection = true    # 默认 false
 
 ## 观察与接管
 
-- 观察页：`http://127.0.0.1:9527/`，多终端 Tab、只读、随时接入补历史。
+- 观察页：`http://127.0.0.1:9527/`，多终端 Tab、只读、随时接入补历史；按命令段分组并显示段头（状态与退出码、命令原文、pwd、耗时），长输出滚动时段头粘在顶部；stderr 行左侧色条 + 浅底纹；还原程序输出的 SGR 颜色/属性与 OSC 8 链接（Ctrl/Cmd 点击打开）；位于底部时自动跟随新输出，上滚暂停并出现「跳到最新」；`Ctrl/Cmd+F` 页内查找高亮全部与当前匹配；右侧概览标记与 `Alt+↑/↓` 在命令段间跳转；默认软折行，窄屏自动换行。
 - 多个 MCP 进程同时启动时，只有先绑到端口的实例提供页面；其余在 stderr 警告后继续提供 MCP 工具。
 - 接管：页面按终端粒度锁定，锁定期间模型指令返回 `locked_by_human`，键盘直通；交还即恢复。
+- 模型侧 `terminal_screen` 与 CDP 输出保持纯文本；样式段与命令段元数据仅作为观察页协议的可选扩展字段下发。
 - CDP（`[web] cdp = true`）：`ws://127.0.0.1:9527/cdp`，JSON-RPC 2.0：
 
 ```json
@@ -145,6 +146,16 @@ allow_sudo_injection = true    # 默认 false
 ```
 
 通知：`terminal.snapshot` / `terminal.output` / `terminal.state` / `terminal.takeover`。
+
+### 观察页截图
+
+![观察页：命令段头、stderr 标记、SGR 样式与链接](docs/screenshots/observer.png)
+
+*命令段头（成功 / 失败 / 零输出 / 运行中）、stderr 色条、SGR 颜色与属性、OSC 8 链接与右侧概览标记。*
+
+![观察页查找：Ctrl/Cmd+F 高亮全部与当前匹配](docs/screenshots/observer-search.png)
+
+*`Ctrl/Cmd+F` 页内查找：全部匹配高亮、当前匹配单独标出、显示计数并支持上下跳。*
 
 ## 开发
 
