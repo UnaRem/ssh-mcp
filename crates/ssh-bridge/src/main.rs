@@ -1,5 +1,5 @@
 //! 常驻 SSH 桥的可执行入口：无参数时以 stdio 起 MCP 服务；
-//! `--version` 只打印版本，`--check-config` 只读校验本机配置。
+//! `--version` 只打印版本，`--check-config` 只读校验本机配置，`update` 更新当前二进制。
 
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -7,13 +7,28 @@ use std::str::FromStr;
 use ssh_bridge::known_hosts::HostKeyPolicy;
 
 const USAGE: &str = "用法: ssh-bridge [--version] [--check-config] [--host-key tofu|strict]
+       ssh-bridge update
 
 无参数时以 stdio 起 MCP 服务。--check-config 只加载并校验本机配置（策略、审计、落盘、
 Web、凭据与 ~/.ssh/config），不连远端、不起 Web、不进 MCP；有错误时以非零退出码结束。
-host key 默认 tofu（首次记录），strict 只接受已记录指纹。";
+host key 默认 tofu（首次记录），strict 只接受已记录指纹。
+update 从 GitHub Releases 下载当前平台最新发布包并替换当前可执行文件，需重启 MCP 进程生效。";
+
+const UPDATE_USAGE: &str = "用法: ssh-bridge update
+
+从 GitHub Releases 下载当前平台（windows-x64 / linux-x64）的最新发布包，
+校验 SHA-256 与 `--version` 后替换当前可执行文件。只替换二进制，不修改配置、
+凭据与 known_hosts，也不会重启正在运行的 MCP 进程；更新后需重启 MCP 客户端/agent。
+可用 SSH_BRIDGE_UPDATE_BASE_URL 覆盖发布通道（HTTPS 镜像或回环 HTTP，测试用）。";
 
 fn main() -> ExitCode {
-    let command = match parse_args(std::env::args().skip(1)) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("update") {
+        args.remove(0);
+        return update_command(&args);
+    }
+    ssh_bridge::update::cleanup_stale_update_files_for_current();
+    let command = match parse_args(args.into_iter()) {
         Ok(Some(command)) => command,
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
@@ -25,6 +40,30 @@ fn main() -> ExitCode {
         Command::CheckConfig => check_config(),
         Command::Serve(options) => serve(options.host_key_policy),
     }
+}
+
+fn update_command(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        return match ssh_bridge::update::update_current() {
+            Ok(report) => {
+                for warning in &report.warnings {
+                    eprintln!("警告：{warning}");
+                }
+                println!("{}", report.outcome.describe());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("更新失败：{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+        println!("{UPDATE_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("update 不接受参数：{}\n\n{UPDATE_USAGE}", args.join(" "));
+    ExitCode::from(2)
 }
 
 /// 无参数路径：以 stdio 起 MCP 服务（Web 观察页由库内部启动）。

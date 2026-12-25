@@ -390,3 +390,247 @@ fn check_config_warns_about_ignored_ssh_config_lines() {
         "非法 Port 应作为警告列出：{stdout}"
     );
 }
+
+#[test]
+fn update_help_and_argument_errors_are_readable() {
+    let sandbox = Sandbox::new("update-help");
+    let help = run(&sandbox, &["--help"]);
+    assert!(help.status.success(), "stderr={}", stderr_of(&help));
+    assert!(
+        stdout_of(&help).contains("ssh-bridge update"),
+        "全局帮助应列出 update 子命令：{}",
+        stdout_of(&help)
+    );
+    let update_help = run(&sandbox, &["update", "--help"]);
+    assert!(
+        update_help.status.success(),
+        "stderr={}",
+        stderr_of(&update_help)
+    );
+    let text = stdout_of(&update_help);
+    assert!(text.contains("ssh-bridge update"), "{text}");
+    assert!(
+        text.contains("SHA-256") && text.contains("不修改配置"),
+        "{text}"
+    );
+    let bad = run(&sandbox, &["update", "extra"]);
+    assert!(!bad.status.success(), "额外参数应非零退出");
+    assert!(
+        stderr_of(&bad).contains("update 不接受参数"),
+        "stderr 应说明参数错误：{}",
+        stderr_of(&bad)
+    );
+}
+
+#[test]
+fn update_failure_exits_nonzero_with_readable_error() {
+    let sandbox = Sandbox::new("update-404");
+    let server = TestServer::start(std::collections::HashMap::new());
+    let output = sandbox
+        .command()
+        .arg("update")
+        .env("SSH_BRIDGE_UPDATE_BASE_URL", &server.base_url)
+        .output()
+        .expect("运行 update 子进程");
+    assert!(!output.status.success(), "网络失败应非零退出");
+    assert!(stdout_of(&output).is_empty(), "失败时 stdout 应保持安静");
+    let stderr = stderr_of(&output);
+    assert!(
+        stderr.contains("更新失败") && stderr.contains("404"),
+        "{stderr}"
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|line| line.contains("ssh-bridge-") && line.contains(".zip")),
+        "应请求当前平台发布资产：{:?}",
+        server.requests()
+    );
+}
+
+#[test]
+fn update_command_downloads_checks_and_reports_up_to_date() {
+    let sandbox = Sandbox::new("update-up-to-date");
+    let platform = ssh_bridge::update::Platform::detect().expect("当前测试平台应受支持");
+    let source = PathBuf::from(env!("CARGO_BIN_EXE_ssh-bridge"));
+    let target = sandbox.path(if cfg!(windows) {
+        "ssh-bridge.exe"
+    } else {
+        "ssh-bridge"
+    });
+    std::fs::copy(&source, &target).expect("复制当前二进制");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .expect("设置可执行权限");
+    }
+
+    let binary = std::fs::read(&source).expect("读取当前二进制");
+    let archive = {
+        use std::io::Write as _;
+        let mut output = std::io::Cursor::new(Vec::new());
+        let mut writer = zip::ZipWriter::new(&mut output);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer
+            .start_file(platform.binary_name(), options)
+            .expect("写入 zip 条目");
+        writer.write_all(&binary).expect("写入当前二进制");
+        writer.finish().expect("完成 zip");
+        output.into_inner()
+    };
+    let hash = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(&archive);
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let manifest = format!("{hash}  {}\n", platform.asset_name());
+    let server = TestServer::start(std::collections::HashMap::from([
+        ("/SHA256SUMS.txt".to_string(), (200, manifest.into_bytes())),
+        (format!("/{}", platform.asset_name()), (200, archive)),
+    ]));
+
+    let mut command = Command::new(&target);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("SSH_BRIDGE_") {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .arg("update")
+        .env("SSH_BRIDGE_UPDATE_BASE_URL", &server.base_url)
+        .output()
+        .expect("运行复制后的 ssh-bridge update");
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(output.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stdout.contains("已是最新版本") && stdout.contains(env!("CARGO_PKG_VERSION")),
+        "同版本应报告最新且不替换：{stdout}"
+    );
+    assert!(
+        stderr.is_empty(),
+        "校验通过且同版本时 stderr 应安静：{stderr}"
+    );
+    let names: Vec<String> = std::fs::read_dir(&sandbox.dir)
+        .expect("列出沙箱目录")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "不应留下临时文件：{names:?}");
+}
+
+struct TestServer {
+    base_url: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl TestServer {
+    fn start(responses: std::collections::HashMap<String, (u16, Vec<u8>)>) -> Self {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("绑定本地发布源");
+        listener.set_nonblocking(true).expect("设置非阻塞");
+        let addr = listener.local_addr().expect("读取端口");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let requests_thread = requests.clone();
+        let join = std::thread::spawn(move || {
+            while !stop_thread.load(AtomicOrdering::Relaxed) {
+                let stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                handle_test_http(stream, &responses, &requests_thread);
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            stop,
+            join: Some(join),
+            requests,
+        }
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().expect("读取请求记录").clone()
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+fn handle_test_http(
+    mut stream: std::net::TcpStream,
+    responses: &std::collections::HashMap<String, (u16, Vec<u8>)>,
+    requests: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::time::Duration;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let first_line = String::from_utf8_lossy(&request)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    requests.lock().expect("记录请求").push(first_line.clone());
+    let path = first_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .to_string();
+    let (status, body) = responses
+        .get(&path)
+        .map(|(status, body)| (*status, body.as_slice()))
+        .unwrap_or((404, &[]));
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Status",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}

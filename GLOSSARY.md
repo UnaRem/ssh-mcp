@@ -35,3 +35,7 @@ _Avoid_: 锁定、占用
 **观察协议**:
 **观察页**与 ssh-bridge 之间通过 `/ws` 交换的 JSON 帧约定。
 _Avoid_: WS API、推送协议
+
+**自更新**:
+本地执行 `ssh-bridge update` 时，从 GitHub Releases 下载当前平台最新发布包，校验后替换当前可执行文件；只替换二进制，不改配置、不自动重启已有 MCP 进程。
+_Avoid_: 热升级、自动升级

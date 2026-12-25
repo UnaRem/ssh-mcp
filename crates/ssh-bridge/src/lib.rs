@@ -16,4 +16,5 @@ pub mod scrollback;
 pub mod ssh;
 pub mod terminal;
 pub mod transfer;
+pub mod update;
 pub mod web;

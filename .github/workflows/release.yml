@@ -230,6 +230,14 @@ jobs:
             test -f "dist/$name" || { echo "缺少带版本号资产 $name"; exit 1; }
           done
 
+      - name: 生成并校验 SHA-256 清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum ssh-bridge-*.zip | sort -k2 > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
       - name: 创建 tag 并挂 Release
         uses: softprops/action-gh-release@v2
         with:
@@ -237,4 +245,6 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: ssh-bridge v${{ needs.version.outputs.version }}
           generate_release_notes: true
-          files: dist/*.zip
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
