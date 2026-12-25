@@ -103,6 +103,8 @@ const FIFO_PROBE_MARKER: &str = "SSHFIFO_OK";
 /// 对外统一报 `LOCKED_BY_HUMAN`（见 [`LOCKED_BY_HUMAN_STATE`]）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalState {
+    /// 已登记占位、正在建立连接与启动远端 shell；尚不能执行命令或接管。
+    Connecting,
     Idle,
     Running,
 }
@@ -110,6 +112,7 @@ pub enum TerminalState {
 impl TerminalState {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Connecting => "CONNECTING",
             Self::Idle => "IDLE",
             Self::Running => "RUNNING",
         }
@@ -346,6 +349,19 @@ impl HostState {
             .map(|terminal| terminal.info())
             .collect()
     }
+
+    /// 摘除满足条件的终端并返回，调用方在释放池锁后注销与收尾。
+    fn remove_where(&mut self, predicate: impl Fn(&Terminal) -> bool) -> Vec<Arc<Terminal>> {
+        let ids: Vec<String> = self
+            .terminals
+            .iter()
+            .filter(|(_, terminal)| predicate(terminal))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| self.terminals.remove(&id))
+            .collect()
+    }
 }
 
 impl TerminalPool {
@@ -485,11 +501,32 @@ impl TerminalPool {
         target: &Target,
     ) -> Result<(), ToolError> {
         if !self.inner.ssh.connection_lost(target).await {
+            // 连接可能已由其它路径（终端创建或文件传输）换代：旧终端立即失效。
+            if let Some(current) = self.inner.ssh.current_epoch(target).await {
+                self.drop_terminals_before(host, current).await;
+            }
             return Ok(());
         }
         let epoch = self.inner.ssh.current_epoch(target).await.unwrap_or(0);
         self.recover(host, target, "SSH 连接已断开".to_string(), epoch)
             .await
+    }
+
+    /// 让终端池与当前连接代次对齐；文件传输改走新连接后由调用方触发。
+    pub(crate) async fn reconcile(&self, target: &Target) {
+        let Some(host) = self.inner.hosts.lock().await.get(&target.key()).cloned() else {
+            return;
+        };
+        let Some(current) = self.inner.ssh.current_epoch(target).await else {
+            return;
+        };
+        self.drop_terminals_before(&host, current).await;
+    }
+
+    /// 丢弃早于 `epoch` 的终端；只按 `<` 比较，避免误删并发重连后更新的终端。
+    async fn drop_terminals_before(&self, host: &Arc<HostTerminals>, epoch: u64) {
+        let stale = Self::remove_terminals_where(host, |terminal| terminal.epoch() < epoch).await;
+        Self::retire_terminals(stale).await;
     }
 
     /// 断线恢复：标记这一代连接、丢弃旧一代终端、重连。
@@ -502,24 +539,43 @@ impl TerminalPool {
         epoch: u64,
     ) -> Result<(), ToolError> {
         self.inner.ssh.mark_broken(target, reason, epoch).await;
-        let connection = self.inner.ssh.ensure_connected(target).await?;
+        // 断线后旧一代终端已不可用：先从池与观察页同步移除，不让旧标签停在重连期间。
+        let broken = Self::remove_terminals_where(host, |terminal| terminal.epoch() <= epoch).await;
+        Self::unregister_terminals(&broken);
+        let connected = self.inner.ssh.ensure_connected(target).await;
+        Self::shutdown_terminals(broken).await;
+        let connection = connected?;
         let current = connection.epoch();
-        let stale: Vec<Arc<Terminal>> = {
-            let mut state = host.state.lock().await;
-            let ids: Vec<String> = state
-                .terminals
-                .iter()
-                .filter(|(_, terminal)| terminal.epoch() != current)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| state.terminals.remove(&id))
-                .collect()
-        };
-        for terminal in stale {
+        let stale = Self::remove_terminals_where(host, |terminal| terminal.epoch() < current).await;
+        Self::retire_terminals(stale).await;
+        Ok(())
+    }
+
+    /// 从主机池摘除满足条件的终端并返回，调用方负责注销与收尾。
+    async fn remove_terminals_where(
+        host: &Arc<HostTerminals>,
+        predicate: impl Fn(&Terminal) -> bool,
+    ) -> Vec<Arc<Terminal>> {
+        let mut state = host.state.lock().await;
+        state.remove_where(predicate)
+    }
+
+    /// 先从观察页同步撤掉标签，再等待可能走网络的终端收尾。
+    async fn retire_terminals(terminals: Vec<Arc<Terminal>>) {
+        Self::unregister_terminals(&terminals);
+        Self::shutdown_terminals(terminals).await;
+    }
+
+    fn unregister_terminals(terminals: &[Arc<Terminal>]) {
+        for terminal in terminals {
+            terminal.unregister_observer();
+        }
+    }
+
+    async fn shutdown_terminals(terminals: Vec<Arc<Terminal>>) {
+        for terminal in terminals {
             terminal.shutdown().await;
         }
-        Ok(())
     }
 
     /// 取一个终端；默认终端不存在时惰性创建。返回新建时使用的连接种类。
@@ -551,9 +607,14 @@ impl TerminalPool {
         )
         .await?;
         let kind = spawned.created_via;
+        let epoch = spawned.epoch();
+        // 建连过程中若内部换了连接代次，旧一代终端已经从连接层失效。
+        let stale = state.remove_where(|terminal| terminal.epoch() < epoch);
         state
             .terminals
             .insert(DEFAULT_TERMINAL.to_string(), spawned.clone());
+        drop(state);
+        Self::retire_terminals(stale).await;
         Ok((spawned, Some(kind)))
     }
 
@@ -600,7 +661,11 @@ impl TerminalPool {
         )
         .await?;
         let info = terminal.info();
+        let epoch = terminal.epoch();
+        let stale = state.remove_where(|existing| existing.epoch() < epoch);
         state.terminals.insert(id, terminal);
+        drop(state);
+        Self::retire_terminals(stale).await;
         Ok(info)
     }
 
@@ -759,13 +824,26 @@ struct Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let feed = self
-            .feed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let (Some(observer), Some(feed)) = (&self.observer, feed) {
-            observer.unregister_feed(&feed);
+        self.unregister_observer();
+    }
+}
+
+/// 建连阶段的临时登记：任何提前返回或 future 被取消都同步注销占位终端。
+struct FeedRegistration {
+    observer: Option<Observer>,
+    feed: Arc<dyn TerminalFeed>,
+}
+
+impl FeedRegistration {
+    fn disarm(&mut self) {
+        self.observer = None;
+    }
+}
+
+impl Drop for FeedRegistration {
+    fn drop(&mut self) {
+        if let Some(observer) = self.observer.take() {
+            observer.unregister_feed(&self.feed);
         }
     }
 }
@@ -903,6 +981,12 @@ fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 读任务自然结束时用来注销观察页登记的凭据；只持弱引用，避免与 feed 成环。
+struct ObserverCleanup {
+    observer: Observer,
+    feed: std::sync::Weak<ObserverFeed>,
+}
+
 /// 读任务共享给执行侧的状态。
 struct Shared {
     stdout: OutputBuffer,
@@ -935,6 +1019,8 @@ struct Shared {
     notify: Arc<Notify>,
     /// Web 观察页的变化版本号；每次屏幕或状态变化都推进，多个观察者各持一个订阅。
     revision: watch::Sender<u64>,
+    /// 读任务自然退出时通知观察页移除本终端；终端销毁或失败收尾时也会同步注销。
+    observer_cleanup: Option<ObserverCleanup>,
 }
 
 impl Shared {
@@ -973,6 +1059,7 @@ impl Shared {
             last_activity: None,
             notify: Arc::new(Notify::new()),
             revision,
+            observer_cleanup: None,
         }
     }
 
@@ -1208,6 +1295,34 @@ impl Terminal {
         scrollback: &ScrollbackSettings,
         observer: &Observer,
     ) -> Result<Arc<Terminal>, ToolError> {
+        // 先登记连接中的占位终端，再等待远端握手：建连期间观察页就有它。
+        let shared = Arc::new(StdMutex::new(Shared::new_with(
+            &target.key(),
+            &id,
+            scrollback,
+        )));
+        let feed: Arc<dyn TerminalFeed> = {
+            let feed_arc = Arc::new(ObserverFeed {
+                host: target.key(),
+                terminal: id.clone(),
+                label: label.clone(),
+                is_default: id == DEFAULT_TERMINAL,
+                shared: shared.clone(),
+            });
+            let mut state = lock_shared(&shared);
+            state.state = TerminalState::Connecting;
+            state.observer_cleanup = Some(ObserverCleanup {
+                observer: observer.clone(),
+                feed: Arc::downgrade(&feed_arc),
+            });
+            feed_arc
+        };
+        observer.register(feed.clone());
+        let mut registration = FeedRegistration {
+            observer: Some(observer.clone()),
+            feed: feed.clone(),
+        };
+
         let TerminalChannel {
             channel,
             kind: connection,
@@ -1221,11 +1336,6 @@ impl Terminal {
                 target: target.key(),
                 message: format!("在远端启动 {SHELL_COMMAND} 失败：{error}"),
             })?;
-        let shared = Arc::new(StdMutex::new(Shared::new_with(
-            &target.key(),
-            &id,
-            scrollback,
-        )));
         // 提权口令只在开关打开时进入内存；读不到凭据文件按「不注入」处理，
         // 不让凭据问题妨碍普通命令。
         let sudo_password = ssh
@@ -1262,6 +1372,12 @@ impl Terminal {
             fifo,
             fifo_ready: AtomicBool::new(false),
         });
+        // 交给终端持有；此后 start_shell 失败、close、Drop 都由终端同步注销观察页。
+        *terminal
+            .feed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(feed);
+        registration.disarm();
         if let Err(error) = terminal.start_shell().await {
             terminal.shutdown().await;
             return Err(error);
@@ -1271,25 +1387,24 @@ impl Terminal {
         if terminal.probe_fifo().await {
             terminal.fifo_ready.store(true, Ordering::Release);
         }
-        // shell 启动成功后才登记：启动失败的终端不会在观察页留下幽灵 Tab。
-        let feed: Arc<dyn TerminalFeed> = Arc::new(ObserverFeed {
-            host: terminal.target.key(),
-            terminal: terminal.id.clone(),
-            label: terminal.label.clone(),
-            is_default: terminal.id == DEFAULT_TERMINAL,
-            shared: terminal.shared.clone(),
-        });
-        observer.register(feed.clone());
-        *terminal
-            .feed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(feed);
         Ok(terminal)
     }
 
     /// 这个终端所属的连接代次；连接换代后旧终端不再算数。
     fn epoch(&self) -> u64 {
         self.connection.epoch()
+    }
+
+    /// 从观察页立即注销本终端；重复调用安全，不会误删同名的后继终端。
+    fn unregister_observer(&self) {
+        let feed = self
+            .feed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let (Some(observer), Some(feed)) = (&self.observer, feed) {
+            observer.unregister_feed(&feed);
+        }
     }
 
     /// 连接层失效时给出的错误：调用方据此决定重连与是否重放。
@@ -1589,8 +1704,7 @@ kill -INT -- -\"$g\"",
         {
             let mut shared = lock_shared(&self.shared);
             shared.active_nonce = Some(nonce.clone());
-            shared.state = TerminalState::Running;
-            shared.bump();
+            // 启动握手仍属于连接过程，保持 CONNECTING；首个哨兵帧到达时才转 IDLE。
         }
         let Some(writer) = core.writer.as_ref() else {
             return Err(ToolError::Internal(format!(
@@ -1921,6 +2035,8 @@ kill -INT -- -\"$g\"",
 
     /// 让远端 shell 正常退出，并停掉读任务。
     async fn close(&self) {
+        // 先同步撤掉观察页标签，再等待网络关闭；不让关闭过程拖住界面更新。
+        self.unregister_observer();
         self.close_input().await;
         // 先让可能在等待的 `terminal_wait` 看到终止并退出，而不是等到自己的超时。
         {
@@ -1947,6 +2063,7 @@ kill -INT -- -\"$g\"",
     /// 启动失败或被连接换代淘汰时的收尾：只关通道与读任务，不额外发 `exit`。
     /// 同时把终端标记为不可用，让可能存在的等待者立刻退出而不是等到自己的超时。
     async fn shutdown(&self) {
+        self.unregister_observer();
         self.close_input().await;
         {
             let mut shared = lock_shared(&self.shared);
@@ -1996,6 +2113,12 @@ impl TerminalFeed for ObserverFeed {
     /// 观察页的状态帧则由版本号推进自动广播，不需要另建锁表。
     fn takeover(&self) -> Result<(), String> {
         let mut shared = lock_shared(&self.shared);
+        if shared.state == TerminalState::Connecting {
+            return Err(format!(
+                "终端 {}（主机 {}）仍在连接中，尚不能接管",
+                self.terminal, self.host
+            ));
+        }
         if !shared.alive {
             return Err(format!(
                 "终端 {}（主机 {}）不可用：远端 shell 已退出，无法接管",
@@ -2331,8 +2454,7 @@ async fn reader_loop(
         }
     }
 
-    close_input(&input).await;
-    {
+    let cleanup = {
         let mut shared = lock_shared(&shared);
         if !pending.is_empty() {
             shared.stdout.push_bytes(&pending);
@@ -2349,7 +2471,16 @@ async fn reader_loop(
         // 终止也是状态变化：唤醒正在等待 exit / idle / pattern 的调用方与观察页。
         shared.notify.notify_one();
         shared.bump();
+        shared.observer_cleanup.take()
+    };
+    // 远端 shell 自己退出或断线：先同步撤掉观察页标签，再关闭输入泵等网络收尾。
+    if let Some(cleanup) = cleanup
+        && let Some(feed) = cleanup.feed.upgrade()
+    {
+        let feed: Arc<dyn TerminalFeed> = feed;
+        cleanup.observer.unregister_feed(&feed);
     }
+    close_input(&input).await;
     let _ = events.send(ReaderEvent::Closed);
 }
 
@@ -3273,5 +3404,91 @@ mod tests {
         let snapshot = feed.snapshot(100);
         assert_eq!(snapshot.lines, ["before", "after"]);
         assert_eq!(snapshot.line_blocks, vec![None, Some(1)]);
+    }
+
+    #[tokio::test]
+    async fn spawn_registers_connecting_terminal_immediately_and_cleans_up_on_cancel() {
+        use crate::known_hosts::HostKeyPolicy;
+
+        // 一个接受 TCP 连接但不发 SSH banner 的本地端口，让建连停在等待握手处。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定本地端口");
+        let port = listener.local_addr().expect("读取本地端口").port();
+        let hold = tokio::spawn(async move {
+            let Ok((_stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let target = Target {
+            user: "tester".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            identity_files: Vec::new(),
+            alias: "loopback".to_string(),
+        };
+        let temp = std::env::temp_dir();
+        let pool = TerminalPool::new(
+            SshPool::new(
+                HostKeyPolicy::Tofu,
+                temp.join(format!("ssh-bridge-known-hosts-{}", new_nonce())),
+            ),
+            ScrollbackSettings {
+                max_lines: 10,
+                spill_dir: temp.join(format!("ssh-bridge-spill-{}", new_nonce())),
+            },
+        );
+        let observer = pool.observer();
+        let create = {
+            let pool = pool.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                pool.create(
+                    &target,
+                    Some("builder".to_string()),
+                    Some("term_02".to_string()),
+                )
+                .await
+            })
+        };
+
+        let feed = {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Some(feed) = observer
+                    .list()
+                    .into_iter()
+                    .find(|feed| feed.info().terminal == "term_02")
+                {
+                    break feed;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "建连尚未完成时观察页就应已登记 CONNECTING 终端"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        assert_eq!(feed.info().label.as_deref(), Some("builder"));
+        assert_eq!(feed.state(), "CONNECTING");
+        let error = feed.takeover().expect_err("连接中的终端不允许接管");
+        assert!(
+            error.contains("连接中"),
+            "拒绝文案应说明终端仍在连接：{error}"
+        );
+
+        create.abort();
+        let _ = create.await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !observer.list().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "创建任务被取消后观察页应移除占位终端"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        hold.abort();
+        let _ = hold.await;
     }
 }

@@ -461,6 +461,45 @@ async fn index_page_is_served_inline() {
     server.shutdown().await;
 }
 
+/// 注册表变化（新终端、CONNECTING 状态、移除）应即时推给订阅者。
+#[tokio::test]
+async fn registry_changes_push_connecting_and_removal() {
+    let observer = Observer::new();
+    let feed = std::sync::Arc::new(FakeFeed::new("u@h:1", "term_02"));
+    feed.set_state("CONNECTING");
+    let registered: std::sync::Arc<dyn TerminalFeed> = feed.clone();
+    observer.register(registered.clone());
+    let server = start_server(&observer).await;
+
+    let mut client = connect(&server).await;
+    let (_text, initial) = next_event(&mut client, "terminals").await;
+    assert_eq!(
+        initial["list"][0]["state"],
+        json!("CONNECTING"),
+        "终端列表应直接带上 CONNECTING 状态"
+    );
+    send(&mut client, json!({"type": "subscribe"})).await;
+    next_event(&mut client, "terminals").await;
+    next_event(&mut client, "snapshot").await;
+    assert_eq!(
+        next_event(&mut client, "state").await.1["state"],
+        json!("CONNECTING")
+    );
+
+    feed.set_state("IDLE");
+    assert_eq!(
+        next_event(&mut client, "state").await.1["state"],
+        json!("IDLE")
+    );
+
+    observer.unregister_feed(&registered);
+    let (_text, removed) = next_event(&mut client, "terminals").await;
+    assert_eq!(removed["list"], json!([]), "注销后应立即推送空列表");
+
+    drop(client);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn subscribe_all_receives_new_terminal_snapshot() {
     let observer = Observer::new();

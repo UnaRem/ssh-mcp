@@ -787,7 +787,12 @@ impl SshBridge {
             target.host.as_str(),
             user_host.as_str(),
         ];
-        crate::transfer::execute(&self.ssh, &target, policy, &candidates, request.entries).await
+        let outcome =
+            crate::transfer::execute(&self.ssh, &target, policy, &candidates, request.entries)
+                .await;
+        // 传输在连接不可用时可能自行重连换代；让终端池立即丢掉旧一代终端。
+        self.terminals.reconcile(&target).await;
+        outcome
     }
 
     /// 取该主机待派发的「环境已重置」提醒。必须在工具逻辑执行之后调用：

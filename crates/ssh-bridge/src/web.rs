@@ -38,7 +38,7 @@
 //! - `{"type":"takeover","terminal":"main","host":"user@host:port"}`：人类接管该终端，
 //!   它进入 `LOCKED_BY_HUMAN`：模型侧的 `terminal_exec` / `terminal_input` /
 //!   `terminal_wait` 一律返回 `locked_by_human` 且不执行，只读操作照旧。`host` 省略时
-//!   要求终端 id 全局唯一。
+//!   要求终端 id 全局唯一。尚在 `CONNECTING` 的终端拒绝接管并回 `error`。
 //! - `{"type":"release","terminal":"main","host":"..."}`：交还该终端，状态回到真实的
 //!   `IDLE` / `RUNNING`，模型下一条指令立即恢复，不需要重建终端。
 //! - `{"type":"input","terminal":"main","host":"...","data":"y\n"}`：人类键盘输入，原样
@@ -51,7 +51,9 @@
 //! 服务端 → 客户端：
 //!
 //! - `{"type":"terminals","list":[{"host","terminal","label","is_default","state"}]}`：
-//!   当前登记的全部终端。连接建立时、订阅全部时、终端创建/关闭时推送。
+//!   当前登记的全部终端。连接建立时、订阅全部时、终端登记（开始连接）与注销
+//!   （关闭/启动失败/断线换代）时推送；连接中的终端 `state` 为 `CONNECTING`，
+//!   就绪后的状态变化走 `state` 帧。
 //! - `{"type":"snapshot","host","terminal","cursor","lines":[...],"partial"?}`：
 //!   订阅时先给的历史视图。`lines` 是屏幕缓冲里最近至多 10000 行（受字节预算限制时
 //!   少给）；`cursor` 是最后一条**已换行结束**行的序号；`partial=true` 表示 `lines`
@@ -73,8 +75,8 @@
 //!   更新帧。命令段字段：`id`、`command`、`pwd?`、`start_seq`、`end_seq?`、
 //!   `started_ms`、`duration_ms?`、`exit_code?`、`status`（`running` / `ok` /
 //!   `failed` / `incomplete`）、`revision`。
-//! - `{"type":"state","host","terminal","state"}`：终端状态变化（`IDLE` / `RUNNING` /
-//!   `LOCKED_BY_HUMAN`）。接管与交还都会向所有订阅者广播一帧。
+//! - `{"type":"state","host","terminal","state"}`：终端状态变化（`CONNECTING` /
+//!   `IDLE` / `RUNNING` / `LOCKED_BY_HUMAN`）。接管与交还都会向所有订阅者广播一帧。
 //! - `{"type":"error","message"}`：订阅参数不成立等请求错误。
 //!
 //! 新增字段全部是可选的：旧客户端只读 `lines`/`cursor`/`partial` 仍可正常工作。
@@ -289,7 +291,7 @@ pub type HumanInputFuture<'a> = Pin<Box<dyn Future<Output = Result<usize, String
 pub trait TerminalFeed: Send + Sync {
     /// 终端身份。
     fn info(&self) -> FeedInfo;
-    /// 当前对外状态（`IDLE` / `RUNNING` / `LOCKED_BY_HUMAN`）。
+    /// 当前对外状态（`CONNECTING` / `IDLE` / `RUNNING` / `LOCKED_BY_HUMAN`）。
     fn state(&self) -> String;
     /// 取最近 `max_lines` 行的历史视图。
     fn snapshot(&self, max_lines: usize) -> FeedSnapshot;
@@ -302,7 +304,7 @@ pub trait TerminalFeed: Send + Sync {
     fn takeover(&self) -> Result<(), String> {
         Err(format!("终端 {} 不支持人类接管", self.info().terminal))
     }
-    /// 人类交还该终端；成功后 `state()` 回到真实的 IDLE / RUNNING。
+    /// 人类交还该终端；成功后 `state()` 回到真实的 CONNECTING / IDLE / RUNNING。
     fn release(&self) -> Result<(), String> {
         Err(format!(
             "终端 {} 不支持人类接管，因此也无从交还",

@@ -36,12 +36,16 @@
   .tab .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
               background: #57c98a; margin-right: 6px; vertical-align: 1px; }
   .tab.running .dot { background: #e3b341; }
+  .tab.connecting .dot { background: #61afef; animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
   .tabwrap { display: inline-flex; align-items: stretch; }
   .tabwrap .tab { border-radius: 5px 0 0 0; }
   .tabwrap .lock { padding: 5px 8px; border: 1px solid #2a2e37; border-bottom: none; border-left: none;
                    border-radius: 0 5px 0 0; background: #181b22; color: #8d93a1;
                    cursor: pointer; font-size: 11px; white-space: nowrap; }
   .tabwrap .lock:hover { color: #d7dae0; }
+  .tabwrap.connecting .lock { opacity: 0.45; cursor: default; }
+  .tabwrap.connecting .lock:hover { color: #8d93a1; }
   .tabwrap.locked .tab { color: #ffb86b; border-color: #6b4a1f; }
   .tabwrap.locked .lock { color: #111318; background: #ffb86b; border-color: #6b4a1f; }
   .tabwrap.locked .dot { background: #ffb86b; }
@@ -156,6 +160,7 @@
   const labelOf = (t) => (t.label ? t.label + " (" + t.terminal + ")" : t.terminal) + " · " + t.host;
   const stateOf = (terminal) => terminal.info.state || "IDLE";
   const isLocked = (terminal) => stateOf(terminal) === "LOCKED_BY_HUMAN";
+  const isConnecting = (terminal) => stateOf(terminal) === "CONNECTING";
   const activeTerminal = () => (active === null ? null : terminals.get(active));
 
   function toHex(n) { return n.toString(16).padStart(2, "0"); }
@@ -197,6 +202,7 @@
   }
 
   function toggleTakeover(terminal) {
+    if (isConnecting(terminal)) return;
     send({
       type: isLocked(terminal) ? "release" : "takeover",
       host: terminal.info.host,
@@ -244,7 +250,8 @@
       tabsEl.appendChild(wrap);
       if (active === null) active = key;
     } else {
-      Object.assign(terminal.info, info);
+      if (info.label !== undefined) terminal.info.label = info.label;
+      if (info.state !== undefined) terminal.info.state = info.state;
     }
     terminal.tab.textContent = "";
     const dot = document.createElement("span");
@@ -252,6 +259,19 @@
     terminal.tab.appendChild(dot);
     terminal.tab.appendChild(document.createTextNode(labelOf(terminal.info)));
     return terminal;
+  }
+
+  function removeTerminal(key) {
+    const terminal = terminals.get(key);
+    if (!terminal) return false;
+    terminal.wrap.remove();
+    terminals.delete(key);
+    if (active !== key) return false;
+    active = terminals.size > 0 ? terminals.keys().next().value : null;
+    autoFollow = true;
+    followEl.hidden = true;
+    recomputeMatches();
+    return true;
   }
 
   function selectTerminal(key) {
@@ -271,10 +291,14 @@
   function renderChrome() {
     for (const [key, terminal] of terminals) {
       const locked = isLocked(terminal);
+      const connecting = isConnecting(terminal);
       terminal.tab.classList.toggle("active", key === active);
-      terminal.tab.classList.toggle("running", !locked && terminal.info.state === "RUNNING");
+      terminal.tab.classList.toggle("running", !locked && !connecting && stateOf(terminal) === "RUNNING");
+      terminal.tab.classList.toggle("connecting", connecting);
       terminal.wrap.classList.toggle("locked", locked);
+      terminal.wrap.classList.toggle("connecting", connecting);
       terminal.lock.textContent = locked ? "交还" : "接管";
+      terminal.lock.disabled = connecting;
     }
     const terminal = activeTerminal();
     hintEl.textContent = terminal && isLocked(terminal) ? "已接管：键盘输入直通该终端" : "";
@@ -1024,11 +1048,27 @@
       try { event = JSON.parse(message.data); } catch { return; }
       if (!event || typeof event.type !== "string") return;
       if (event.type === "terminals") {
-        for (const info of event.list || []) {
-          const terminal = ensureTerminal(info);
-          terminal.info.state = info.state;
+        if (!Array.isArray(event.list)) return;
+        const keep = new Set();
+        for (const info of event.list) {
+          ensureTerminal(info);
+          keep.add(keyOf(info));
+        }
+        let activeRemoved = false;
+        for (const key of Array.from(terminals.keys())) {
+          if (!keep.has(key) && removeTerminal(key)) activeRemoved = true;
         }
         renderChrome();
+        if (activeRemoved) {
+          if (activeTerminal()) {
+            renderActive();
+            if (autoFollow) scrollToBottom();
+          } else {
+            screenEl.replaceChildren();
+            overviewEl.replaceChildren();
+            updateFindCount();
+          }
+        }
       } else if (event.type === "snapshot") {
         const terminal = ensureTerminal({ host: event.host, terminal: event.terminal });
         applySnapshot(terminal, event);

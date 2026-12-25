@@ -46,8 +46,8 @@
 //! - `terminal.output`：参数与 snapshot 相同，表示 cursor 之后的新增量。只包含新
 //!   结束的行；当前行仍在增长时最后一条以 `partial=true` 标出，客户端应覆盖自己
 //!   的尾部。cursor 单调前进或保持不变（只有当前行变化时不变）。
-//! - `terminal.state`：参数 `{"host","terminal","state"}`，状态为 `IDLE` /
-//!   `RUNNING` / `LOCKED_BY_HUMAN`。
+//! - `terminal.state`：参数 `{"host","terminal","state"}`，状态为 `CONNECTING` /
+//!   `IDLE` / `RUNNING` / `LOCKED_BY_HUMAN`。
 //! - `terminal.takeover`：参数 `{"host","terminal","locked":true|false}`，接管
 //!   状态翻转时推送。
 //!
