@@ -40,6 +40,17 @@ impl TestTarget {
     }
 }
 
+/// 生成给别名使用的 ssh config；`HostName` 只放主机，端口必须单独写在 `Port`。
+fn alias_ssh_config(alias: &str, target: &TestTarget) -> String {
+    let resolved = ssh_bridge::config::SshConfig::parse("")
+        .resolve(&target.spec())
+        .expect("测试目标应能解析为主机与端口");
+    format!(
+        "Host {alias}\n  HostName {}\n  User {}\n  Port {}\n",
+        resolved.host, resolved.user, resolved.port
+    )
+}
+
 fn test_target() -> Option<TestTarget> {
     let host = std::env::var("SSH_BRIDGE_TEST_HOST").ok();
     let user = std::env::var("SSH_BRIDGE_TEST_USER").ok();
@@ -519,6 +530,22 @@ fn ssh_config_change_is_visible_without_restart() {
 
 /// 同一连接键换别名调用时，凭据必须按本次调用的别名解析，不能沿用第一次调用的 Target。
 #[test]
+fn alias_ssh_config_separates_host_and_port() {
+    let target = TestTarget {
+        host: "127.0.0.1:2222".to_string(),
+        user: "bridge".to_string(),
+        password: "unused".to_string(),
+    };
+    let config = alias_ssh_config("omp_cred_probe", &target);
+    let resolved = ssh_bridge::config::SshConfig::parse(&config)
+        .resolve("omp_cred_probe")
+        .expect("别名应可解析");
+    assert_eq!(resolved.host, "127.0.0.1", "config:\n{config}");
+    assert_eq!(resolved.port, 2222, "config:\n{config}");
+    assert_eq!(resolved.user, "bridge");
+}
+
+#[test]
 fn alias_call_after_different_spec_uses_its_own_credentials() {
     let Some(target) = test_target() else {
         return;
@@ -528,14 +555,8 @@ fn alias_call_after_different_spec_uses_its_own_credentials() {
     // 全局口令留空，逼密码认证只走本地凭据文件里的别名条目。
     let mut mcp = Mcp::start_with_credentials("", &credentials);
     mcp.initialize();
-    std::fs::write(
-        mcp.ssh_config_path(),
-        format!(
-            "Host {alias}\n  HostName {}\n  User {}\n  Port 22\n",
-            target.host, target.user
-        ),
-    )
-    .expect("写入 ssh config");
+    std::fs::write(mcp.ssh_config_path(), alias_ssh_config(alias, &target))
+        .expect("写入 ssh config");
 
     // 先用 user@host 调用同一目标：按连接键建立主机条目，但找不到该写法的口令而失败。
     let failed = mcp.exec(&target.spec(), "echo POISON", Some(5000));
