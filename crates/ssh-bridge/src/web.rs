@@ -11,6 +11,8 @@
 //! bind = "127.0.0.1"  # 默认回环地址；非回环绑定需 SSH_BRIDGE_WEB_ALLOW_REMOTE=1
 //! port = 9527         # 默认 9527
 //! cdp = false         # 默认 false；true 时在同一服务上开 /cdp（JSON-RPC 2.0）
+//! host_status = true  # 默认 true；false 时不采集机器状态、不显示浮窗
+//! host_status_interval_ms = 2000  # 默认 2000，合法范围 500..=60000
 //! ```
 //!
 //! 环境变量 `SSH_BRIDGE_WEB_BIND` / `SSH_BRIDGE_WEB_PORT` 覆盖对应字段（空值忽略）。
@@ -77,6 +79,14 @@
 //!   `failed` / `incomplete`）、`revision`。
 //! - `{"type":"state","host","terminal","state"}`：终端状态变化（`CONNECTING` /
 //!   `IDLE` / `RUNNING` / `LOCKED_BY_HUMAN`）。接管与交还都会向所有订阅者广播一帧。
+//! - `{"type":"host_status","host","state","sampled_ms"?,"stale_ms"?,"metrics"?,"error"?}`：
+//!   主机机器状态。`host` 与终端共用连接键；`state` 为 `connecting` / `live` / `stale` /
+//!   `unavailable`。只为当前 WS 连接订阅了终端的主机按需轮询；主机至少有一个非
+//!   `CONNECTING` 终端时才探测。`metrics` 字段：`cpu_percent`、`load1/5/15`、`mem_total_bytes`、
+//!   `mem_used_bytes`、`swap_total_bytes`、`swap_used_bytes`、`disk_total_bytes`、
+//!   `disk_used_bytes`、`net_rx_bps`、`net_tx_bps`（字节/秒）、`uptime_seconds`；首次采样
+//!   CPU 与网络为 `null`。`stale` 保留上次成功指标与 `sampled_ms`，带 `stale_ms` 与 `error`；
+//!   `unavailable` 尚未成功过且带 `error`。旧客户端忽略未知帧类型。
 //! - `{"type":"error","message"}`：订阅参数不成立等请求错误。
 //!
 //! 新增字段全部是可选的：旧客户端只读 `lines`/`cursor`/`partial` 仍可正常工作。
@@ -117,6 +127,10 @@ use tokio::task::JoinHandle;
 
 pub use crate::screen::{Color, StreamSource, StyleRun};
 
+use crate::host_status::{
+    DEFAULT_INTERVAL_MS, HostProbe, HostStatus, HostStatusHub, MAX_INTERVAL_MS, MIN_INTERVAL_MS,
+};
+
 /// 默认绑定地址：只监听本机回环。
 pub const DEFAULT_BIND: &str = "127.0.0.1";
 /// 默认端口。
@@ -141,6 +155,10 @@ pub struct WebConfig {
     pub port: u16,
     /// 是否在同一服务上挂载 `/cdp`（JSON-RPC 2.0 北向）。默认关闭。
     pub cdp: bool,
+    /// 是否采集并推送机器状态。默认开启。
+    pub host_status: bool,
+    /// 机器状态轮询间隔（毫秒）；默认 2000，合法范围 500..=60000。
+    pub host_status_interval_ms: u64,
 }
 
 impl Default for WebConfig {
@@ -150,6 +168,8 @@ impl Default for WebConfig {
             bind: DEFAULT_BIND.to_string(),
             port: DEFAULT_PORT,
             cdp: false,
+            host_status: true,
+            host_status_interval_ms: DEFAULT_INTERVAL_MS,
         }
     }
 }
@@ -161,6 +181,8 @@ impl WebConfig {
         bind: Option<&str>,
         port: Option<u16>,
         cdp: Option<bool>,
+        host_status: Option<bool>,
+        host_status_interval_ms: Option<u64>,
     ) -> Result<Self, String> {
         let defaults = Self::default();
         let bind = match bind {
@@ -173,11 +195,22 @@ impl WebConfig {
                 trimmed.to_string()
             }
         };
+        let interval = match host_status_interval_ms {
+            None => defaults.host_status_interval_ms,
+            Some(value) if (MIN_INTERVAL_MS..=MAX_INTERVAL_MS).contains(&value) => value,
+            Some(value) => {
+                return Err(format!(
+                    "web.host_status_interval_ms 必须在 {MIN_INTERVAL_MS}..={MAX_INTERVAL_MS} 之间，收到 {value}"
+                ));
+            }
+        };
         Ok(Self {
             enabled: enabled.unwrap_or(defaults.enabled),
             bind,
             port: port.unwrap_or(defaults.port),
             cdp: cdp.unwrap_or(defaults.cdp),
+            host_status: host_status.unwrap_or(defaults.host_status),
+            host_status_interval_ms: interval,
         })
     }
 
@@ -520,9 +553,13 @@ fn is_loopback_bind(bind: &str) -> bool {
 
 /// 按配置启动 Web 观察页。`enabled=false` 返回 `Ok(None)` 且不绑定端口。
 ///
-/// 绑定失败（例如端口被占用）返回带 `bind:port` 的可读错误；调用方应把它当作
-/// 启动失败，而不是继续在没有观察页的情况下运行。
-pub async fn start(config: &WebConfig, observer: Observer) -> Result<Option<WebServer>, String> {
+/// `host_probe` 只在 `[web] host_status = true` 时用于按需采集机器状态；
+/// 测试可注入假探测源。绑定失败返回带 `bind:port` 的可读错误。
+pub async fn start(
+    config: &WebConfig,
+    observer: Observer,
+    host_probe: Option<Arc<dyn HostProbe>>,
+) -> Result<Option<WebServer>, String> {
     if !config.enabled {
         return Ok(None);
     }
@@ -542,14 +579,24 @@ pub async fn start(config: &WebConfig, observer: Observer) -> Result<Option<WebS
         )
     })?;
 
+    let host_status = if config.host_status {
+        host_probe.map(|probe| HostStatusHub::new(probe, config.host_status_interval_ms))
+    } else {
+        None
+    };
+    let state = AppState {
+        observer: observer.clone(),
+        host_status,
+    };
     let mut app = Router::new()
         .route("/", get(index))
-        .route("/ws", get(ws_handler));
+        .route("/ws", get(ws_handler))
+        .with_state(state);
     // 关闭时根本不注册路由，/cdp 由 axum 统一返回 404；MCP 与观察页不受影响。
+    // CDP 只需要终端注册表，独立提供自己的 Observer 状态。
     if config.cdp {
-        app = app.merge(crate::cdp::router());
+        app = app.merge(crate::cdp::router().with_state(observer));
     }
-    let app = app.with_state(observer);
     let (shutdown, shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
         let served = axum::serve(listener, app)
@@ -568,15 +615,21 @@ pub async fn start(config: &WebConfig, observer: Observer) -> Result<Option<WebS
     }))
 }
 
+#[derive(Clone)]
+struct AppState {
+    observer: Observer,
+    host_status: Option<HostStatusHub>,
+}
+
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
 async fn ws_handler(
     ws: WebSocketUpgrade,
-    State(observer): State<Observer>,
+    State(state): State<AppState>,
 ) -> impl axum::response::IntoResponse {
-    ws.on_upgrade(move |socket| run_client(socket, observer))
+    ws.on_upgrade(move |socket| run_client(socket, state.observer, state.host_status))
 }
 
 /// 客户端命令。除 `subscribe` 外还有 `takeover` / `release` / `input`；
@@ -601,11 +654,26 @@ struct Subscription {
     state: String,
 }
 
-/// 驱动一个 WebSocket 连接：读订阅命令、推注册表变化、推每个终端的变化。
-async fn run_client(socket: WebSocket, observer: Observer) {
+/// 驱动一个 WebSocket 连接；连接结束时释放该客户端观察的主机。
+async fn run_client(socket: WebSocket, observer: Observer, host_status: Option<HostStatusHub>) {
+    let client_id = host_status.as_ref().map(HostStatusHub::next_client_id);
+    run_client_loop(socket, observer, host_status.clone(), client_id).await;
+    if let (Some(hub), Some(client_id)) = (host_status, client_id) {
+        hub.remove_client(client_id);
+    }
+}
+
+async fn run_client_loop(
+    socket: WebSocket,
+    observer: Observer,
+    host_status: Option<HostStatusHub>,
+    client_id: Option<u64>,
+) {
     let (mut sink, mut stream) = socket.split();
     let mut subscriptions: BTreeMap<TerminalKey, Subscription> = BTreeMap::new();
     let mut hub = observer.changes();
+    let mut host_revision = host_status.as_ref().map(HostStatusHub::changes);
+    let mut host_sent: BTreeMap<String, HostStatus> = BTreeMap::new();
     let mut subscribe_all = false;
 
     if send_terminals(&mut sink, &observer).await.is_err() {
@@ -689,52 +757,184 @@ async fn run_client(socket: WebSocket, observer: Observer) {
                                 }
                             }
                         }
+                        if sync_host_status_if_enabled(
+                            &mut sink,
+                            &observer,
+                            &host_status,
+                            client_id,
+                            &subscriptions,
+                            &mut host_sent,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
                     // 只读观察页：Binary / Pong 等输入不转发、不处理。
                     Some(Ok(_)) => {}
                 }
             }
             Some((key, receiver, result)) = changed.next() => {
-                if let Some(subscription) = subscriptions.get_mut(&key) {
+                let state_changed = if let Some(subscription) = subscriptions.get_mut(&key) {
                     // 终端被注销导致 watch 关闭：连接继续保留，等注册表更新移除订阅。
                     if result.is_err() {
                         continue;
                     }
                     subscription.changes = receiver;
-                    if send_delta(&mut sink, subscription).await.is_err() {
-                        break;
+                    match send_delta(&mut sink, subscription).await {
+                        Ok(changed) => changed,
+                        Err(_) => break,
                     }
+                } else {
+                    false
+                };
+                if state_changed
+                    && sync_host_status_if_enabled(
+                        &mut sink,
+                        &observer,
+                        &host_status,
+                        client_id,
+                        &subscriptions,
+                        &mut host_sent,
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
             }
-            result = hub.changed(), if subscribe_all => {
+            result = wait_host_revision(&mut host_revision), if !host_sent.is_empty() => {
+                if !result {
+                    break;
+                }
+                if let Some(receiver) = host_revision.as_mut() {
+                    let _ = receiver.borrow_and_update();
+                }
+                if sync_host_status_if_enabled(
+                    &mut sink,
+                    &observer,
+                    &host_status,
+                    client_id,
+                    &subscriptions,
+                    &mut host_sent,
+                )
+                .await
+                .is_err()
+                {
+                    break;
+                }
+            }
+            result = hub.changed() => {
                 if result.is_err() {
                     break;
                 }
-                let current: BTreeSet<TerminalKey> = observer
-                    .list()
-                    .into_iter()
-                    .map(|feed| {
+                if subscribe_all {
+                    let current: BTreeSet<TerminalKey> = observer
+                        .list()
+                        .into_iter()
+                        .map(|feed| {
+                            let info = feed.info();
+                            (info.host, info.terminal)
+                        })
+                        .collect();
+                    subscriptions.retain(|key, _| current.contains(key));
+                    if send_terminals(&mut sink, &observer).await.is_err() {
+                        break;
+                    }
+                    for feed in observer.list() {
                         let info = feed.info();
-                        (info.host, info.terminal)
-                    })
-                    .collect();
-                subscriptions.retain(|key, _| current.contains(key));
-                if send_terminals(&mut sink, &observer).await.is_err() {
-                    break;
+                        let key = (info.host, info.terminal);
+                        if subscriptions.contains_key(&key) {
+                            continue;
+                        }
+                        if subscribe_one(&mut sink, feed, key, &mut subscriptions).await.is_err() {
+                            return;
+                        }
+                    }
                 }
-                for feed in observer.list() {
-                    let info = feed.info();
-                    let key = (info.host, info.terminal);
-                    if subscriptions.contains_key(&key) {
-                        continue;
-                    }
-                    if subscribe_one(&mut sink, feed, key, &mut subscriptions).await.is_err() {
-                        return;
-                    }
+                if sync_host_status_if_enabled(
+                    &mut sink,
+                    &observer,
+                    &host_status,
+                    client_id,
+                    &subscriptions,
+                    &mut host_sent,
+                )
+                .await
+                .is_err()
+                {
+                    break;
                 }
             }
         }
     }
+}
+
+async fn wait_host_revision(receiver: &mut Option<watch::Receiver<u64>>) -> bool {
+    match receiver {
+        Some(receiver) => receiver.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn sync_host_status_if_enabled(
+    sink: &mut WsSink,
+    observer: &Observer,
+    host_status: &Option<HostStatusHub>,
+    client_id: Option<u64>,
+    subscriptions: &BTreeMap<TerminalKey, Subscription>,
+    sent: &mut BTreeMap<String, HostStatus>,
+) -> Result<(), ()> {
+    if let (Some(hub), Some(client_id)) = (host_status, client_id) {
+        sync_host_status(sink, observer, hub, client_id, subscriptions, sent).await
+    } else {
+        Ok(())
+    }
+}
+
+async fn sync_host_status(
+    sink: &mut WsSink,
+    observer: &Observer,
+    hub: &HostStatusHub,
+    client_id: u64,
+    subscriptions: &BTreeMap<TerminalKey, Subscription>,
+    sent: &mut BTreeMap<String, HostStatus>,
+) -> Result<(), ()> {
+    let feeds = observer.list();
+    let current: BTreeSet<TerminalKey> = feeds
+        .iter()
+        .map(|feed| {
+            let info = feed.info();
+            (info.host, info.terminal)
+        })
+        .collect();
+    let mut desired = BTreeMap::new();
+    for key in subscriptions.keys() {
+        if !current.contains(key) {
+            continue;
+        }
+        let host = &key.0;
+        if desired.contains_key(host) {
+            continue;
+        }
+        let ready = feeds.iter().any(|feed| {
+            let info = feed.info();
+            info.host == *host && feed.state() != "CONNECTING"
+        });
+        desired.insert(host.clone(), ready);
+    }
+    hub.sync_client(client_id, &desired);
+    sent.retain(|host, _| desired.contains_key(host));
+    for host in desired.keys() {
+        if let Some(latest) = hub.current(host)
+            && sent.get(host) != Some(&latest)
+        {
+            send_value(sink, latest.to_json()).await?;
+            sent.insert(host.clone(), latest);
+        }
+    }
+    Ok(())
 }
 
 type WsSink = SplitSink<WebSocket, Message>;
@@ -873,19 +1073,21 @@ fn block_json(block: &FeedBlock) -> Value {
 }
 
 /// 读取并下发一个终端自上次以来的增量。
-async fn send_delta(sink: &mut WsSink, subscription: &mut Subscription) -> Result<(), ()> {
+async fn send_delta(sink: &mut WsSink, subscription: &mut Subscription) -> Result<bool, ()> {
     let info = subscription.feed.info();
     let delta = subscription
         .feed
         .delta_since(subscription.cursor, subscription.blocks_cursor);
     let state = subscription.feed.state();
+    let mut state_changed = false;
     if state != subscription.state {
         send_state(sink, &info, &state).await?;
         subscription.state = state;
+        state_changed = true;
     }
     if delta.lines.is_empty() && delta.blocks.is_empty() {
         subscription.blocks_cursor = delta.blocks_cursor;
-        return Ok(());
+        return Ok(state_changed);
     }
     let mut event = json!({
         "type": "lines",
@@ -906,7 +1108,7 @@ async fn send_delta(sink: &mut WsSink, subscription: &mut Subscription) -> Resul
     send_value(sink, event).await?;
     subscription.cursor = delta.cursor;
     subscription.blocks_cursor = delta.blocks_cursor;
-    Ok(())
+    Ok(state_changed)
 }
 
 async fn send_terminals(sink: &mut WsSink, observer: &Observer) -> Result<(), ()> {
@@ -964,6 +1166,8 @@ mod tests {
         assert_eq!(config.bind, "127.0.0.1");
         assert_eq!(config.port, 9527);
         assert!(!config.cdp, "CDP 默认关闭");
+        assert!(config.host_status, "机器状态默认开启");
+        assert_eq!(config.host_status_interval_ms, DEFAULT_INTERVAL_MS);
     }
 
     #[test]
@@ -980,19 +1184,42 @@ mod tests {
 
     #[test]
     fn config_section_accepts_disabled_and_custom_bind() {
-        let config =
-            WebConfig::from_section(Some(false), Some("192.168.10.2"), Some(9000), Some(true))
-                .expect("合法 [web] 段");
+        let config = WebConfig::from_section(
+            Some(false),
+            Some("192.168.10.2"),
+            Some(9000),
+            Some(true),
+            Some(false),
+            Some(2500),
+        )
+        .expect("合法 [web] 段");
         assert!(!config.enabled);
         assert_eq!(config.bind, "192.168.10.2");
         assert_eq!(config.port, 9000);
         assert!(config.cdp);
+        assert!(!config.host_status);
+        assert_eq!(config.host_status_interval_ms, 2500);
 
-        let defaults = WebConfig::from_section(None, None, None, None).expect("全部省略取默认值");
+        let defaults =
+            WebConfig::from_section(None, None, None, None, None, None).expect("全部省略取默认值");
         assert_eq!(defaults, WebConfig::default());
 
-        let error =
-            WebConfig::from_section(None, Some("  "), None, None).expect_err("空白 bind 非法");
+        let error = WebConfig::from_section(None, Some("  "), None, None, None, None)
+            .expect_err("空白 bind 非法");
         assert!(error.contains("web.bind"), "{error}");
+
+        for bad in [0, 499, 60001] {
+            let error = WebConfig::from_section(None, None, None, None, None, Some(bad))
+                .expect_err("越界间隔必须被拒绝");
+            assert!(error.contains("web.host_status_interval_ms"), "{error}");
+        }
+        assert!(
+            WebConfig::from_section(None, None, None, None, Some(true), Some(500)).is_ok(),
+            "下界应合法"
+        );
+        assert!(
+            WebConfig::from_section(None, None, None, None, Some(true), Some(60_000)).is_ok(),
+            "上界应合法"
+        );
     }
 }

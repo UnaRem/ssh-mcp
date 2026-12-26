@@ -280,7 +280,10 @@ fn check_policy(report: &mut Report) {
     if web.enabled {
         report.push_ok(
             "web",
-            format!("enabled=true bind={}:{}", web.bind, web.port),
+            format!(
+                "enabled=true bind={}:{} host_status={} interval_ms={}",
+                web.bind, web.port, web.host_status, web.host_status_interval_ms
+            ),
         );
         if !is_loopback_bind(&web.bind) {
             report.push_warn(

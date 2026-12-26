@@ -9,6 +9,7 @@ pub mod check;
 pub mod config;
 pub mod credentials;
 pub mod error;
+pub mod host_status;
 pub mod known_hosts;
 pub mod policy;
 mod screen;

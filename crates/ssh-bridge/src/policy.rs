@@ -454,8 +454,26 @@ impl PolicyConfig {
         };
         let web = match raw.web {
             Some(raw) => {
-                WebConfig::from_section(raw.enabled, raw.bind.as_deref(), raw.port, raw.cdp)
-                    .map_err(|message| format!("[web] 段无法使用：{message}"))?
+                let host_status_interval_ms = match raw.host_status_interval_ms {
+                    None => None,
+                    Some(toml::Value::Integer(value)) if value >= 0 => Some(value as u64),
+                    Some(other) => {
+                        return Err(format!(
+                            "[web] 段无法使用：web.host_status_interval_ms 必须是整数（{}..={}），收到 {other}",
+                            crate::host_status::MIN_INTERVAL_MS,
+                            crate::host_status::MAX_INTERVAL_MS
+                        ));
+                    }
+                };
+                WebConfig::from_section(
+                    raw.enabled,
+                    raw.bind.as_deref(),
+                    raw.port,
+                    raw.cdp,
+                    raw.host_status,
+                    host_status_interval_ms,
+                )
+                .map_err(|message| format!("[web] 段无法使用：{message}"))?
             }
             None => WebConfig::default(),
         };
@@ -831,6 +849,8 @@ struct RawWeb {
     bind: Option<String>,
     port: Option<u16>,
     cdp: Option<bool>,
+    host_status: Option<bool>,
+    host_status_interval_ms: Option<toml::Value>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3500,15 +3520,22 @@ command = "ls"
         assert_eq!(defaults.web().bind, "127.0.0.1");
         assert_eq!(defaults.web().port, 9527);
         assert!(!defaults.web().cdp, "CDP 默认关闭");
+        assert!(defaults.web().host_status, "机器状态默认开启");
+        assert_eq!(
+            defaults.web().host_status_interval_ms,
+            crate::host_status::DEFAULT_INTERVAL_MS
+        );
 
         let config = PolicyConfig::parse(
-            "[web]\nenabled = false\nbind = \"0.0.0.0\"\nport = 12345\ncdp = true\n",
+            "[web]\nenabled = false\nbind = \"0.0.0.0\"\nport = 12345\ncdp = true\nhost_status = false\nhost_status_interval_ms = 500\n",
         )
         .expect("[web] 合法配置应可解析");
         assert!(!config.web().enabled);
         assert_eq!(config.web().bind, "0.0.0.0");
         assert_eq!(config.web().port, 12345);
         assert!(config.web().cdp);
+        assert!(!config.web().host_status);
+        assert_eq!(config.web().host_status_interval_ms, 500);
 
         let error =
             PolicyConfig::parse("[web]\nbind = \"   \"\n").expect_err("空白 bind 必须被拒绝");
@@ -3517,5 +3544,25 @@ command = "ls"
         let unknown =
             PolicyConfig::parse("[web]\nlisteners = 2\n").expect_err("未知 [web] 字段必须被拒绝");
         assert!(unknown.contains("listeners"), "{unknown}");
+    }
+
+    #[test]
+    fn web_host_status_interval_is_range_checked() {
+        for bad in [0, 499, 60_001] {
+            let error = PolicyConfig::parse(&format!("[web]\nhost_status_interval_ms = {bad}\n"))
+                .expect_err("越界间隔必须被拒绝");
+            assert!(error.contains("web.host_status_interval_ms"), "{error}");
+            assert!(error.contains("500") && error.contains("60000"), "{error}");
+        }
+        for bad in ["\"fast\"", "-1", "false"] {
+            let error = PolicyConfig::parse(&format!("[web]\nhost_status_interval_ms = {bad}\n"))
+                .expect_err("非整数间隔必须被拒绝");
+            assert!(error.contains("host_status_interval_ms"), "{error}");
+            assert!(error.contains("500") && error.contains("60000"), "{error}");
+        }
+        assert!(
+            PolicyConfig::parse("[web]\nhost_status_interval_ms = 60000\n").is_ok(),
+            "上界应合法"
+        );
     }
 }

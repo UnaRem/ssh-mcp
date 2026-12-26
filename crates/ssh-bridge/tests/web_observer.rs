@@ -4,10 +4,15 @@
 //! tokio-tungstenite 充当浏览器验证：多客户端一致、终端隔离、晚加入快照衔接、
 //! `enabled=false` 不监听、端口占用启动失败。
 
-use std::sync::{Mutex, MutexGuard};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use ssh_bridge::host_status::{HostProbe, HostSample};
 use ssh_bridge::web::{
     Color, FeedBlock, FeedDelta, FeedInfo, FeedSnapshot, HumanInputFuture, Observer, StreamSource,
     StyleRun, TerminalFeed, WebConfig, WebServer, start,
@@ -171,11 +176,13 @@ fn config() -> WebConfig {
         bind: "127.0.0.1".to_string(),
         port: 0,
         cdp: false,
+        host_status: false,
+        host_status_interval_ms: 2_000,
     }
 }
 
 async fn start_server(observer: &Observer) -> WebServer {
-    start(&config(), observer.clone())
+    start(&config(), observer.clone(), None)
         .await
         .expect("测试服务应能绑定随机端口")
         .expect("enabled=true 时应返回服务句柄")
@@ -222,6 +229,106 @@ async fn subscribe(client: &mut Client, terminal: Option<&str>) {
         command["host"] = json!("u@h:1");
     }
     send(client, command).await;
+}
+
+struct FakeProbe {
+    calls: AtomicUsize,
+    reply: Mutex<Result<HostSample, String>>,
+    hosts: Mutex<Vec<String>>,
+}
+
+impl FakeProbe {
+    fn new(sample: HostSample) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            reply: Mutex::new(Ok(sample)),
+            hosts: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_sample(&self, sample: HostSample) {
+        *lock(&self.reply) = Ok(sample);
+    }
+
+    fn set_error(&self, message: &str) {
+        *lock(&self.reply) = Err(message.to_string());
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn called_hosts(&self) -> Vec<String> {
+        lock(&self.hosts).clone()
+    }
+}
+
+impl HostProbe for FakeProbe {
+    fn probe<'a>(
+        &'a self,
+        host: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<HostSample, String>> + Send + 'a>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            lock(&self.hosts).push(host.to_string());
+            lock(&self.reply).clone()
+        })
+    }
+}
+
+fn sample(cpu_total: u64, cpu_idle: u64, net_rx: u64, net_tx: u64) -> HostSample {
+    HostSample {
+        cpu_total,
+        cpu_idle,
+        load1: 0.42,
+        load5: 0.31,
+        load15: 0.28,
+        mem_total_bytes: 4096,
+        mem_used_bytes: 1024,
+        swap_total_bytes: 1024,
+        swap_used_bytes: 512,
+        disk_total_bytes: 8192,
+        disk_used_bytes: 2048,
+        net_rx_bytes: net_rx,
+        net_tx_bytes: net_tx,
+        uptime_seconds: 3600,
+    }
+}
+
+fn host_config(interval_ms: u64) -> WebConfig {
+    WebConfig {
+        enabled: true,
+        bind: "127.0.0.1".to_string(),
+        port: 0,
+        cdp: false,
+        host_status: true,
+        host_status_interval_ms: interval_ms,
+    }
+}
+
+async fn start_host_server(
+    observer: &Observer,
+    probe: Arc<FakeProbe>,
+    interval_ms: u64,
+) -> WebServer {
+    start(
+        &host_config(interval_ms),
+        observer.clone(),
+        Some(probe as Arc<dyn HostProbe>),
+    )
+    .await
+    .expect("测试服务应能绑定随机端口")
+    .expect("enabled=true 时应返回服务句柄")
+}
+
+async fn wait_host_status(client: &mut Client, predicate: impl Fn(&Value) -> bool) -> Value {
+    for _ in 0..120 {
+        let (_text, event) = next_event(client, "host_status").await;
+        if predicate(&event) {
+            return event;
+        }
+    }
+    panic!("没有等到期望的 host_status 帧");
 }
 
 #[tokio::test]
@@ -404,8 +511,10 @@ async fn disabled_config_does_not_listen() {
         bind: "127.0.0.1".to_string(),
         port,
         cdp: false,
+        host_status: false,
+        host_status_interval_ms: 2_000,
     };
-    let server = start(&config, observer)
+    let server = start(&config, observer, None)
         .await
         .expect("enabled=false 不应报错");
     assert!(server.is_none(), "enabled=false 时不应启动服务");
@@ -425,8 +534,10 @@ async fn occupied_port_fails_startup_with_readable_error() {
         bind: "127.0.0.1".to_string(),
         port,
         cdp: false,
+        host_status: false,
+        host_status_interval_ms: 2_000,
     };
-    let error = match start(&config, observer).await {
+    let error = match start(&config, observer, None).await {
         Ok(_) => panic!("端口被占用时必须启动失败"),
         Err(error) => error,
     };
@@ -458,6 +569,221 @@ async fn index_page_is_served_inline() {
     assert!(text.starts_with("HTTP/1.1 200"), "首页应返回 200：{text}");
     assert!(text.contains("ssh-bridge 观察页"));
     assert!(text.contains("/ws"), "首页脚本应连接 /ws");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_status_streams_metrics_and_first_delta_is_empty() {
+    let observer = Observer::new();
+    let feed = Arc::new(FakeFeed::new("u@h:1", "main"));
+    observer.register(feed.clone());
+    let probe = Arc::new(FakeProbe::new(sample(100, 80, 0, 0)));
+    let server = start_host_server(&observer, probe.clone(), 100).await;
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    send(&mut client, json!({"type": "subscribe"})).await;
+    next_event(&mut client, "snapshot").await;
+    next_event(&mut client, "state").await;
+
+    let first = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1"
+            && event["state"] == "live"
+            && event["metrics"]["cpu_percent"].is_null()
+            && event["metrics"]["net_rx_bps"].is_null()
+    })
+    .await;
+    assert!(first["sampled_ms"].is_number());
+    assert_eq!(first["metrics"]["load1"], json!(0.42));
+    assert_eq!(first["metrics"]["mem_total_bytes"], json!(4096));
+    assert_eq!(first["metrics"]["uptime_seconds"], json!(3600));
+
+    probe.set_sample(sample(200, 140, 1000, 2000));
+    let second = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1"
+            && event["state"] == "live"
+            && event["metrics"]["cpu_percent"] == json!(40.0)
+    })
+    .await;
+    assert!(second["metrics"]["net_rx_bps"].is_number());
+    assert!(second["metrics"]["net_tx_bps"].is_number());
+    assert!(second.get("error").is_none());
+
+    drop(client);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_status_waits_for_connecting_then_marks_unavailable_stale_and_recovers() {
+    let observer = Observer::new();
+    let feed = Arc::new(FakeFeed::new("u@h:1", "main"));
+    feed.set_state("CONNECTING");
+    observer.register(feed.clone());
+    let probe = Arc::new(FakeProbe::new(sample(100, 80, 0, 0)));
+    probe.set_error("远端不是 Linux");
+    let server = start_host_server(&observer, probe.clone(), 30).await;
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    send(&mut client, json!({"type": "subscribe"})).await;
+    let connecting = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1" && event["state"] == "connecting"
+    })
+    .await;
+    assert!(connecting.get("metrics").is_none());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(probe.calls(), 0, "CONNECTING 时不应探测");
+
+    feed.set_state("IDLE");
+    let unavailable = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1" && event["state"] == "unavailable"
+    })
+    .await;
+    assert_eq!(unavailable["error"], "远端不是 Linux");
+    assert!(unavailable.get("metrics").is_none());
+    assert!(unavailable.get("sampled_ms").is_none());
+
+    probe.set_sample(sample(100, 80, 0, 0));
+    let live = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1"
+            && event["state"] == "live"
+            && event["metrics"]["cpu_percent"].is_null()
+    })
+    .await;
+    let sampled_ms = live["sampled_ms"]
+        .as_u64()
+        .expect("成功采样应带 sampled_ms");
+
+    probe.set_error("连接超时");
+    let stale = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1" && event["state"] == "stale"
+    })
+    .await;
+    assert_eq!(stale["error"], "连接超时");
+    assert_eq!(stale["sampled_ms"], json!(sampled_ms));
+    assert!(stale["stale_ms"].is_number());
+    assert_eq!(stale["metrics"]["load1"], json!(0.42));
+
+    probe.set_sample(sample(200, 140, 1000, 2000));
+    let recovered = wait_host_status(&mut client, |event| {
+        event["host"] == "u@h:1"
+            && event["state"] == "live"
+            && event["metrics"]["cpu_percent"] == json!(40.0)
+    })
+    .await;
+    assert!(recovered.get("error").is_none());
+
+    drop(client);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_status_is_shared_and_stops_when_no_client_remains() {
+    let observer = Observer::new();
+    observer.register(Arc::new(FakeFeed::new("u@h:1", "main")));
+    let probe = Arc::new(FakeProbe::new(sample(100, 80, 0, 0)));
+    let server = start_host_server(&observer, probe.clone(), 1_000).await;
+
+    let mut a = connect(&server).await;
+    next_event(&mut a, "terminals").await;
+    send(&mut a, json!({"type": "subscribe"})).await;
+    wait_host_status(&mut a, |event| event["state"] == "live").await;
+    assert_eq!(probe.calls(), 1);
+
+    let mut b = connect(&server).await;
+    next_event(&mut b, "terminals").await;
+    send(&mut b, json!({"type": "subscribe"})).await;
+    wait_host_status(&mut b, |event| event["host"] == "u@h:1").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(probe.calls(), 1, "第二个观察者应共享同一轮询任务");
+
+    drop(a);
+    drop(b);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stopped = probe.calls();
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    assert_eq!(probe.calls(), stopped, "无观察者后应停止轮询");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_status_only_polls_subscribed_host_and_old_client_keeps_reading() {
+    let observer = Observer::new();
+    let feed_a = Arc::new(FakeFeed::new("u@a:1", "main"));
+    let feed_b = Arc::new(FakeFeed::new("u@b:1", "main"));
+    observer.register(feed_a.clone());
+    observer.register(feed_b);
+    let probe = Arc::new(FakeProbe::new(sample(100, 80, 0, 0)));
+    let server = start_host_server(&observer, probe.clone(), 1_000).await;
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    send(
+        &mut client,
+        json!({"type": "subscribe", "terminal": "main", "host": "u@a:1"}),
+    )
+    .await;
+    wait_host_status(&mut client, |event| {
+        event["host"] == "u@a:1" && event["state"] == "live"
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        probe.called_hosts().iter().all(|host| host == "u@a:1"),
+        "未订阅主机不应被探测：{:?}",
+        probe.called_hosts()
+    );
+
+    // 模拟不认识 host_status 的旧客户端：跳过未知帧后仍能收到终端 lines。
+    feed_a.push_line("after-host-status");
+    let mut got_line = false;
+    for _ in 0..16 {
+        let message = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .expect("旧客户端等待帧超时")
+            .expect("连接不应结束")
+            .expect("读取帧");
+        let Message::Text(text) = message else {
+            continue;
+        };
+        let value: Value = serde_json::from_str(&text).expect("服务端帧必须是 JSON");
+        if value["type"] == "lines"
+            && value["lines"]
+                .as_array()
+                .is_some_and(|lines| lines.iter().any(|line| line == "after-host-status"))
+        {
+            got_line = true;
+            break;
+        }
+    }
+    assert!(got_line, "旧客户端应忽略 host_status 并继续收到 lines");
+
+    drop(client);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_status_disabled_sends_no_status_and_does_not_probe() {
+    let observer = Observer::new();
+    observer.register(Arc::new(FakeFeed::new("u@h:1", "main")));
+    let probe = Arc::new(FakeProbe::new(sample(100, 80, 0, 0)));
+    let mut config = host_config(30);
+    config.host_status = false;
+    let server = start(&config, observer, Some(probe.clone() as Arc<dyn HostProbe>))
+        .await
+        .expect("启动测试服务")
+        .expect("服务句柄");
+
+    let mut client = connect(&server).await;
+    next_event(&mut client, "terminals").await;
+    send(&mut client, json!({"type": "subscribe"})).await;
+    next_event(&mut client, "snapshot").await;
+    next_event(&mut client, "state").await;
+    let extra = tokio::time::timeout(Duration::from_millis(150), client.next()).await;
+    assert!(extra.is_err(), "关闭时应没有额外帧");
+    assert_eq!(probe.calls(), 0);
+
+    drop(client);
     server.shutdown().await;
 }
 

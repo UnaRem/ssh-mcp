@@ -241,6 +241,40 @@ impl SshPool {
         }
     }
 
+    /// 只在已存在的健康连接上开一条 session 通道；不重连、不标记连接失效。
+    /// 机器状态探测走这条路径，通道被拒或超时只影响本次探测，不能波及终端。
+    pub(crate) async fn open_channel_on_existing(
+        &self,
+        host_key: &str,
+    ) -> Result<Channel<Msg>, String> {
+        let slot = {
+            let slots = self.slots.lock().await;
+            slots.get(host_key).cloned()
+        };
+        let Some(slot) = slot else {
+            return Err(format!("主机 {host_key} 尚无可用 SSH 连接"));
+        };
+        let guard = {
+            let state = slot.state.lock().await;
+            let Some(handle) = state
+                .handle
+                .as_ref()
+                .filter(|handle| !handle.is_closed())
+                .cloned()
+            else {
+                return Err(format!("主机 {host_key} 的 SSH 连接当前不可用"));
+            };
+            ConnectionGuard {
+                handle,
+                epoch: state.epoch,
+            }
+        };
+        guard
+            .open_session()
+            .await
+            .map_err(|error| format!("打开探测通道失败：{error}"))
+    }
+
     /// 打开一条供常驻终端使用的通道，并把连接凭证交给调用方做后续健康判断。
     pub async fn open_terminal_channel(
         &self,
@@ -607,4 +641,26 @@ pub(crate) fn reset_warning(target: &Target) -> String {
 不要假设之前的 cd、export、nohup 或后台任务仍然有效，需要时请重新设置。",
         target.key()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn existing_channel_probe_does_not_create_slot_or_reconnect() {
+        let pool = SshPool::new(
+            HostKeyPolicy::Tofu,
+            std::env::temp_dir().join("ssh-bridge-existing-channel-test-known_hosts"),
+        );
+        let error = pool
+            .open_channel_on_existing("u@missing:22")
+            .await
+            .expect_err("不存在的连接应返回错误");
+        assert!(error.contains("尚无可用 SSH 连接"), "{error}");
+        assert!(
+            pool.slots.lock().await.is_empty(),
+            "探测失败不应登记新连接槽"
+        );
+    }
 }

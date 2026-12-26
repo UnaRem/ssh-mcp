@@ -165,11 +165,13 @@ fn config(cdp_enabled: bool) -> WebConfig {
         bind: "127.0.0.1".to_string(),
         port: 0,
         cdp: cdp_enabled,
+        host_status: false,
+        host_status_interval_ms: 2_000,
     }
 }
 
 async fn start_server(observer: &Observer, cdp_enabled: bool) -> WebServer {
-    start(&config(cdp_enabled), observer.clone())
+    start(&config(cdp_enabled), observer.clone(), None)
         .await
         .expect("测试服务应能绑定随机端口")
         .expect("enabled=true 时应返回服务句柄")

@@ -190,6 +190,26 @@ fn check_config_rejects_out_of_range_web_port_in_file() {
 }
 
 #[test]
+fn check_config_rejects_out_of_range_host_status_interval() {
+    let sandbox = Sandbox::new("check-host-status-interval");
+    sandbox.write("policy.toml", "[web]\nhost_status_interval_ms = 100\n");
+    let output = run(&sandbox, &["--check-config"]);
+    let stdout = stdout_of(&output);
+    let stderr = stderr_of(&output);
+    assert!(!output.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(
+        stderr.contains("host_status_interval_ms") && stderr.contains("500"),
+        "stderr 应指出字段与合法范围：{stderr}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.starts_with("[error]") && line.contains("policy")),
+        "检查报告应标出 policy 错误：{stdout}"
+    );
+}
+
+#[test]
 fn check_config_rejects_non_numeric_web_port_env() {
     let sandbox = Sandbox::new("check-web-env");
     let output = sandbox
