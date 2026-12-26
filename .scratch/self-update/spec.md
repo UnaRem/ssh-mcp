@@ -18,5 +18,6 @@
 - 只替换 `current_exe()`；不修改配置与 `config.example.toml`；不自动重启或杀进程。
 - 内置 HTTPS 客户端（ureq + rustls/ring）与 zip 解压依赖；不依赖系统 curl/unzip。
 - 测试/镜像可用 `SSH_BRIDGE_UPDATE_BASE_URL` 覆盖发布通道，仅允许 HTTPS 或回环 HTTP。
+- 下载自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`（含小写），未配置代理时回退 Windows 系统代理（WinINET）；回环地址始终直连。`NO_PROXY` / `ProxyOverride` 按发布入口地址主机匹配，GitHub 重定向沿用同一代理。支持 HTTP 与 SOCKS 代理，IPv6 代理地址会明确报错。
 - 只做 `ssh-bridge update`，不做 `--check` / `--force`。
 - 验收条目见 [issue 01](issues/01-self-update.md)。

@@ -413,6 +413,10 @@ fn update_help_and_argument_errors_are_readable() {
         text.contains("SHA-256") && text.contains("不修改配置"),
         "{text}"
     );
+    assert!(
+        text.contains("HTTPS_PROXY") && text.contains("系统代理"),
+        "{text}"
+    );
     let bad = run(&sandbox, &["update", "extra"]);
     assert!(!bad.status.success(), "额外参数应非零退出");
     assert!(
@@ -447,6 +451,41 @@ fn update_failure_exits_nonzero_with_readable_error() {
         "应请求当前平台发布资产：{:?}",
         server.requests()
     );
+}
+
+#[test]
+fn update_uses_https_proxy_env_for_https_base() {
+    let sandbox = Sandbox::new("update-env-proxy");
+    let server = TestServer::start(std::collections::HashMap::new());
+    let mut command = sandbox.command();
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ] {
+        command.env_remove(key);
+    }
+    let output = command
+        .arg("update")
+        .env("SSH_BRIDGE_UPDATE_BASE_URL", "https://updates.invalid")
+        .env("HTTPS_PROXY", &server.base_url)
+        .output()
+        .expect("运行 update 子进程");
+    assert!(!output.status.success(), "代理返回 404 时应非零退出");
+    let requests = server.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|line| line.starts_with("CONNECT updates.invalid:443 ")),
+        "HTTPS 请求应通过 HTTPS_PROXY 发起 CONNECT：{requests:?}"
+    );
+    let stderr = stderr_of(&output);
+    assert!(stderr.contains("更新失败"), "{stderr}");
 }
 
 #[test]

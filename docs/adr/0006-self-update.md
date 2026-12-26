@@ -12,4 +12,4 @@ GitHub API；发布流水线同时生成 `SHA256SUMS.txt`，下载后先校验 S
 - 调用系统 `curl`/`unzip` 或 PowerShell：否决。自更新不应依赖机器上恰好存在的工具。
 - 自动杀死/重启 MCP 进程：否决。进程由宿主管理，更新命令只替换当前可执行文件并提示重启。
 
-**Consequences**：新增 `ureq`（rustls/ring）与 `zip` 依赖；Linux 用原子重命名覆盖，Windows 先把运行中的旧 exe 改名为备份再放入新文件。候选文件与旧备份在下次启动或更新时按严格文件名清理；测试/镜像可通过 `SSH_BRIDGE_UPDATE_BASE_URL` 覆盖为 HTTPS 或回环 HTTP 地址。发布流水线必须继续维护固定名 zip 与 `SHA256SUMS.txt`，否则 `update` 会失败或告警。清单与资产同源，只防下载损坏，不提供签名或发布者认证。当前版本高于发布版时保持不降级。
+**Consequences**：新增 `ureq`（rustls/ring、socks-proxy）与 `zip` 依赖；Windows 侧读取系统代理需 `winreg`。下载优先读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`，否则回退 Windows 系统代理，回环地址直连；`NO_PROXY` / `ProxyOverride` 按发布入口主机匹配，GitHub 重定向沿用同一代理。Linux 用原子重命名覆盖，Windows 先把运行中的旧 exe 改名为备份再放入新文件。候选文件与旧备份在下次启动或更新时按严格文件名清理；测试/镜像可通过 `SSH_BRIDGE_UPDATE_BASE_URL` 覆盖为 HTTPS 或回环 HTTP 地址。发布流水线必须继续维护固定名 zip 与 `SHA256SUMS.txt`，否则 `update` 会失败或告警。清单与资产同源，只防下载损坏，不提供签名或发布者认证。当前版本高于发布版时保持不降级。

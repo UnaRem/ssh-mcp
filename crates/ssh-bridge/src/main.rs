@@ -19,7 +19,9 @@ const UPDATE_USAGE: &str = "用法: ssh-bridge update
 从 GitHub Releases 下载当前平台（windows-x64 / linux-x64）的最新发布包，
 校验 SHA-256 与 `--version` 后替换当前可执行文件。只替换二进制，不修改配置、
 凭据与 known_hosts，也不会重启正在运行的 MCP 进程；更新后需重启 MCP 客户端/agent。
-可用 SSH_BRIDGE_UPDATE_BASE_URL 覆盖发布通道（HTTPS 镜像或回环 HTTP，测试用）。";
+可用 SSH_BRIDGE_UPDATE_BASE_URL 覆盖发布通道（HTTPS 镜像或回环 HTTP，测试用）。
+下载自动使用 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY / NO_PROXY 环境变量（NO_PROXY 按发布入口主机匹配），
+未配置时在 Windows 读取系统代理；回环地址始终直连。";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();

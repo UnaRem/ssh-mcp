@@ -86,6 +86,8 @@ pub enum UpdateError {
     Executable(String),
     #[error("SSH_BRIDGE_UPDATE_BASE_URL 不合法：{0}；只允许 HTTPS 或回环 HTTP 地址")]
     InvalidBaseUrl(String),
+    #[error("代理配置无效：{0}")]
+    Proxy(String),
     #[error("下载 {url} 失败：{reason}")]
     Download { url: String, reason: String },
     #[error("下载内容超过上限 {0} 字节")]
@@ -119,6 +121,8 @@ struct UpdateOptions {
     executable: PathBuf,
     current_version: Version,
     platform: Platform,
+    /// 解析后的代理 URL；`None` 表示直连。
+    proxy: Option<String>,
 }
 
 impl UpdateOptions {
@@ -135,6 +139,7 @@ impl UpdateOptions {
             Some(value) => validate_base_url(&value)?,
             None => RELEASE_BASE_URL.to_string(),
         };
+        let proxy = resolve_proxy(&base_url)?;
         let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|error| UpdateError::Version(error.to_string()))?;
         Ok(Self {
@@ -142,6 +147,7 @@ impl UpdateOptions {
             executable,
             current_version,
             platform,
+            proxy,
         })
     }
 }
@@ -172,6 +178,322 @@ fn validate_base_url(value: &str) -> Result<String, UpdateError> {
     } else {
         Err(UpdateError::InvalidBaseUrl(value.to_string()))
     }
+}
+
+/// 环境变量里的代理配置快照；与真实环境解耦，便于单测。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct EnvProxy {
+    http: Option<String>,
+    https: Option<String>,
+    all: Option<String>,
+    no_proxy: Vec<String>,
+}
+
+impl EnvProxy {
+    fn from_process() -> Self {
+        fn first_env(names: &[&str]) -> Option<String> {
+            names.iter().find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            })
+        }
+        let mut no_proxy = Vec::new();
+        for name in ["NO_PROXY", "no_proxy"] {
+            if let Ok(value) = std::env::var(name) {
+                no_proxy.extend(split_proxy_rules(&value));
+            }
+        }
+        Self {
+            http: first_env(&["HTTP_PROXY", "http_proxy"]),
+            https: first_env(&["HTTPS_PROXY", "https_proxy"]),
+            all: first_env(&["ALL_PROXY", "all_proxy"]),
+            no_proxy,
+        }
+    }
+
+    fn proxy_for(&self, scheme: &str) -> Option<&str> {
+        match scheme {
+            "https" => self
+                .https
+                .as_deref()
+                .or(self.all.as_deref())
+                .or(self.http.as_deref()),
+            _ => self.http.as_deref().or(self.all.as_deref()),
+        }
+    }
+}
+
+/// Windows 系统代理（WinINET）配置快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SystemProxy {
+    http: Option<String>,
+    https: Option<String>,
+    socks: Option<String>,
+    overrides: Vec<String>,
+}
+
+impl SystemProxy {
+    /// `ProxyServer` 可以是 `host:port`，也可以是 `http=...;https=...;socks=...`。
+    fn parse(server: &str, override_rules: &str) -> Option<Self> {
+        let server = server.trim();
+        if server.is_empty() {
+            return None;
+        }
+        let mut http = None;
+        let mut https = None;
+        let mut socks = None;
+        if server.contains('=') {
+            for entry in server.split(';') {
+                let Some((kind, value)) = entry.split_once('=') else {
+                    continue;
+                };
+                let value = value.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                match kind.trim().to_ascii_lowercase().as_str() {
+                    "http" => http = Some(proxy_url_with_default_scheme(value, "http")),
+                    "https" => https = Some(proxy_url_with_default_scheme(value, "http")),
+                    "socks" => socks = Some(proxy_url_with_default_scheme(value, "socks5")),
+                    _ => {}
+                }
+            }
+        } else {
+            let url = proxy_url_with_default_scheme(server, "http");
+            http = Some(url.clone());
+            https = Some(url);
+        }
+        if http.is_none() && https.is_none() && socks.is_none() {
+            return None;
+        }
+        Some(Self {
+            http,
+            https,
+            socks,
+            overrides: split_proxy_rules(override_rules),
+        })
+    }
+
+    fn proxy_for(&self, scheme: &str) -> Option<&str> {
+        match scheme {
+            "https" => self
+                .https
+                .as_deref()
+                .or(self.http.as_deref())
+                .or(self.socks.as_deref()),
+            _ => self.http.as_deref().or(self.socks.as_deref()),
+        }
+    }
+}
+
+fn proxy_url_with_default_scheme(value: &str, default_scheme: &str) -> String {
+    let value = value.trim();
+    if value.contains("://") {
+        value.to_string()
+    } else {
+        format!("{default_scheme}://{value}")
+    }
+}
+
+fn normalize_proxy_url(raw: &str) -> Result<String, UpdateError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err(UpdateError::Proxy("代理地址为空".to_string()));
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
+        None => ("http".to_string(), raw),
+    };
+    if rest.trim().is_empty() {
+        return Err(UpdateError::Proxy("代理地址为空".to_string()));
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, value)| value)
+        .unwrap_or(authority);
+    if host_port.starts_with('[') {
+        return Err(UpdateError::Proxy("暂不支持 IPv6 代理地址".to_string()));
+    }
+    match scheme.as_str() {
+        "http" | "socks" | "socks4" | "socks4a" | "socks5" => Ok(format!("{scheme}://{rest}")),
+        other => Err(UpdateError::Proxy(format!(
+            "不支持的代理协议 {other:?}（仅支持 http:// 或 socks*://）"
+        ))),
+    }
+}
+
+fn split_proxy_rules(value: &str) -> Vec<String> {
+    value
+        .split(|character: char| character == ',' || character == ';' || character.is_whitespace())
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_matches(|character| character == '[' || character == ']');
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn url_target(url: &str) -> Option<(String, String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, value)| value)
+        .unwrap_or(authority);
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (host, tail) = after_bracket.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default_port);
+        (host.to_string(), port)
+    } else if let Some((host, port_text)) = host_port.rsplit_once(':') {
+        match port_text.parse::<u16>() {
+            Ok(port) => (host.to_string(), port),
+            Err(_) => (host_port.to_string(), default_port),
+        }
+    } else {
+        (host_port.to_string(), default_port)
+    };
+    if host.is_empty() {
+        None
+    } else {
+        Some((scheme, host, port))
+    }
+}
+
+fn split_rule_host_port(rule: &str) -> (String, Option<u16>) {
+    if let Some(after_bracket) = rule.strip_prefix('[') {
+        if let Some((host, tail)) = after_bracket.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|value| value.parse().ok());
+            return (host.to_string(), port);
+        }
+    }
+    if let Some((host, port_text)) = rule.rsplit_once(':') {
+        if !host.contains(':') {
+            if let Ok(port) = port_text.parse::<u16>() {
+                return (host.to_string(), Some(port));
+            }
+        }
+    }
+    (rule.to_string(), None)
+}
+
+fn no_proxy_matches(host: &str, port: u16, rules: &[String]) -> bool {
+    let host = host
+        .trim_matches(|character| character == '[' || character == ']')
+        .to_ascii_lowercase();
+    let local = !host.contains('.') && !host.contains(':');
+    for raw in rules {
+        let rule = raw.trim().to_ascii_lowercase();
+        if rule.is_empty() {
+            continue;
+        }
+        if rule == "*" {
+            return true;
+        }
+        if rule == "<local>" {
+            if local {
+                return true;
+            }
+            continue;
+        }
+        let (rule_host, rule_port) = split_rule_host_port(&rule);
+        if rule_port.is_some_and(|rule_port| rule_port != port) {
+            continue;
+        }
+        let domain = rule_host.trim_start_matches('.');
+        if domain.is_empty() {
+            continue;
+        }
+        if host == domain || host.ends_with(&format!(".{domain}")) {
+            return true;
+        }
+        if let Some(suffix) = rule_host.strip_prefix('*') {
+            if !suffix.is_empty() && host.ends_with(suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 解析 URL 应使用的代理：环境变量优先，其次 Windows 系统代理；回环地址直连。
+fn resolve_proxy_with(
+    url: &str,
+    env: &EnvProxy,
+    system: Option<&SystemProxy>,
+) -> Result<Option<String>, UpdateError> {
+    let Some((scheme, host, port)) = url_target(url) else {
+        return Ok(None);
+    };
+    if is_loopback_host(&host) {
+        return Ok(None);
+    }
+    if no_proxy_matches(&host, port, &env.no_proxy) {
+        return Ok(None);
+    }
+    if let Some(raw) = env.proxy_for(&scheme) {
+        return normalize_proxy_url(raw).map(Some);
+    }
+    if let Some(system) = system {
+        if no_proxy_matches(&host, port, &system.overrides) {
+            return Ok(None);
+        }
+        if let Some(raw) = system.proxy_for(&scheme) {
+            return normalize_proxy_url(raw).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_proxy(url: &str) -> Result<Option<String>, UpdateError> {
+    let env = EnvProxy::from_process();
+    let system = system_proxy();
+    resolve_proxy_with(url, &env, system.as_ref())
+}
+
+#[cfg(windows)]
+fn system_proxy() -> Option<SystemProxy> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled = match key.get_value::<u32, _>("ProxyEnable") {
+        Ok(value) => value != 0,
+        Err(_) => match key.get_value::<String, _>("ProxyEnable") {
+            Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+            Err(_) => return None,
+        },
+    };
+    if !enabled {
+        return None;
+    }
+    let server: String = key.get_value("ProxyServer").ok()?;
+    let overrides: String = key.get_value("ProxyOverride").unwrap_or_default();
+    SystemProxy::parse(&server, &overrides)
+}
+
+#[cfg(not(windows))]
+fn system_proxy() -> Option<SystemProxy> {
+    None
 }
 
 /// 更新命令对外结果。
@@ -253,7 +575,7 @@ fn run_with_probe(
         )));
     }
 
-    let agent = build_agent();
+    let agent = build_agent(options.proxy.as_deref())?;
     let base = options.base_url.trim_end_matches('/');
     let asset = options.platform.asset_name();
     let manifest_url = format!("{base}/{CHECKSUM_ASSET}");
@@ -327,14 +649,19 @@ fn run_with_probe(
     }
 }
 
-fn build_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn build_agent(proxy: Option<&str>) -> Result<ureq::Agent, UpdateError> {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
         .timeout_read(READ_TIMEOUT)
         .timeout_write(WRITE_TIMEOUT)
         .timeout(TOTAL_TIMEOUT)
-        .user_agent(concat!("ssh-bridge/", env!("CARGO_PKG_VERSION")))
-        .build()
+        .user_agent(concat!("ssh-bridge/", env!("CARGO_PKG_VERSION")));
+    if let Some(proxy) = proxy {
+        let proxy = ureq::Proxy::new(proxy)
+            .map_err(|error| UpdateError::Proxy(format!("无法解析代理地址：{error}")))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
 }
 
 /// 下载到内存并限制大小；`allow_not_found` 为真时把 404 当作 `None`。
@@ -827,11 +1154,20 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         requests.lock().expect("记录请求").push(first_line.clone());
-        let path = first_line
+        let target = first_line
             .split_whitespace()
             .nth(1)
             .unwrap_or("/")
             .to_string();
+        // 通过 HTTP 代理访问时请求行是绝对 URI，按路径部分查响应表。
+        let path = target
+            .strip_prefix("http://")
+            .or_else(|| target.strip_prefix("https://"))
+            .map(|rest| match rest.find('/') {
+                Some(index) => rest[index..].to_string(),
+                None => "/".to_string(),
+            })
+            .unwrap_or(target);
         let (status, body) = responses
             .get(path.as_str())
             .cloned()
@@ -884,6 +1220,7 @@ mod tests {
             executable,
             current_version: Version::parse("0.3.0").expect("当前版本"),
             platform: Platform::WindowsX64,
+            proxy: None,
         }
     }
 
@@ -964,6 +1301,176 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "超时应及时返回：{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn proxy_resolution_honors_env_no_proxy_and_windows_system() {
+        let env = EnvProxy {
+            https: Some("127.0.0.1:7890".to_string()),
+            ..EnvProxy::default()
+        };
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &env, None).expect("解析代理"),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        let env = EnvProxy {
+            all: Some("socks5://127.0.0.1:1080".to_string()),
+            ..EnvProxy::default()
+        };
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &env, None).expect("解析SOCKS代理"),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
+        let env = EnvProxy {
+            https: Some("http://127.0.0.1:7890".to_string()),
+            no_proxy: vec!["github.com".to_string(), "*.internal".to_string()],
+            ..EnvProxy::default()
+        };
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &env, None).expect("NO_PROXY"),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_with("https://api.github.com/x", &env, None).expect("NO_PROXY 子域"),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_with("https://api.internal/x", &env, None).expect("NO_PROXY 通配"),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_with("https://example.com/x", &env, None).expect("不匹配 NO_PROXY"),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_with("http://127.0.0.1:8080/x", &env, None).expect("回环地址应直连"),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_with("https://127.example.com/x", &env, None)
+                .expect("以 127. 开头的域名不是回环地址"),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+
+        let system = SystemProxy::parse(
+            "http=10.0.0.1:3128;https=10.0.0.2:8443;socks=10.0.0.3:1080",
+            "<local>;*.internal;example.com:443",
+        )
+        .expect("解析系统代理");
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &EnvProxy::default(), Some(&system))
+                .expect("系统 HTTPS 代理"),
+            Some("http://10.0.0.2:8443".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_with("http://github.com/x", &EnvProxy::default(), Some(&system))
+                .expect("系统 HTTP 代理"),
+            Some("http://10.0.0.1:3128".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_with("https://example.com/x", &EnvProxy::default(), Some(&system))
+                .expect("系统覆盖列表按端口匹配"),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_with(
+                "https://example.com:8443/x",
+                &EnvProxy::default(),
+                Some(&system)
+            )
+            .expect("端口不同应走代理"),
+            Some("http://10.0.0.2:8443".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_with(
+                "https://api.internal/x",
+                &EnvProxy::default(),
+                Some(&system)
+            )
+            .expect("系统覆盖通配"),
+            None
+        );
+        assert_eq!(
+            resolve_proxy_with("https://printer/x", &EnvProxy::default(), Some(&system))
+                .expect("系统 <local> 覆盖"),
+            None
+        );
+
+        let system = SystemProxy::parse("10.0.0.5:8080", "").expect("单地址系统代理");
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &EnvProxy::default(), Some(&system))
+                .expect("单地址同时用于 HTTP/HTTPS"),
+            Some("http://10.0.0.5:8080".to_string())
+        );
+
+        let env = EnvProxy {
+            https: Some("http://127.0.0.1:7890".to_string()),
+            ..EnvProxy::default()
+        };
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &env, Some(&system))
+                .expect("环境变量优先于系统代理"),
+            Some("http://127.0.0.1:7890".to_string())
+        );
+        let env = EnvProxy {
+            no_proxy: vec!["github.com".to_string()],
+            ..EnvProxy::default()
+        };
+        assert_eq!(
+            resolve_proxy_with("https://github.com/x", &env, Some(&system))
+                .expect("环境 NO_PROXY 也阻止回落系统代理"),
+            None
+        );
+
+        let env = EnvProxy {
+            https: Some("https://proxy.example:443".to_string()),
+            ..EnvProxy::default()
+        };
+        assert!(matches!(
+            resolve_proxy_with("https://github.com/x", &env, None),
+            Err(UpdateError::Proxy(_))
+        ));
+        let env = EnvProxy {
+            https: Some("http://[::1]:7890".to_string()),
+            ..EnvProxy::default()
+        };
+        assert!(matches!(
+            resolve_proxy_with("https://github.com/x", &env, None),
+            Err(UpdateError::Proxy(_))
+        ));
+    }
+
+    #[test]
+    fn update_routes_requests_through_explicit_proxy() {
+        let dir = TestDir::new("proxy-route");
+        let executable = temp_executable(&dir);
+        let archive = zip_with(&[("ssh-bridge.exe", b"PROXY_NEW")]);
+        let manifest = format!(
+            "{}  {}\n",
+            sha256_hex(&archive),
+            Platform::WindowsX64.asset_name()
+        );
+        let server = TestServer::start(release_responses(archive, Some(manifest)));
+        let mut options = options(&server, executable.clone());
+        options.base_url = "http://updates.invalid".to_string();
+        options.proxy = Some(server.base_url.clone());
+        let report = run_with_probe(&options, |_| Ok(Version::parse("9.9.9").expect("新版本")))
+            .expect("经代理更新成功");
+        assert!(matches!(report.outcome, UpdateOutcome::Applied { .. }));
+        assert_eq!(fs::read(&executable).expect("读取更新后文件"), b"PROXY_NEW");
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.contains("http://updates.invalid/SHA256SUMS.txt")),
+            "清单请求应走 HTTP 代理：{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.contains("http://updates.invalid/ssh-bridge-windows-x64.zip")),
+            "资产请求应走 HTTP 代理：{requests:?}"
         );
     }
 
@@ -1261,7 +1768,7 @@ mod tests {
     fn fetch_rejects_oversized_manifest() {
         let body = vec![b'a'; (CHECKSUM_MAX_BYTES + 1) as usize];
         let server = TestServer::start(HashMap::from([("/big", (200, body))]));
-        let agent = build_agent();
+        let agent = build_agent(None).expect("构建客户端");
         let error = fetch(
             &agent,
             &format!("{}/big", server.base_url),
