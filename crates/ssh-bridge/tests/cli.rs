@@ -467,6 +467,15 @@ fn update_command_downloads_checks_and_reports_up_to_date() {
             .expect("设置可执行权限");
     }
 
+    // Unix 用同版本的小脚本当发布包二进制，避免把带调试信息的 ELF（可达数百 MB）塞进 zip；
+    // Windows 仍用复制的当前 exe（体积在下载上限内），两边都真实执行 `--version` 探测。
+    #[cfg(unix)]
+    let binary = format!(
+        "#!/bin/sh\necho 'ssh-bridge {}'\n",
+        env!("CARGO_PKG_VERSION")
+    )
+    .into_bytes();
+    #[cfg(not(unix))]
     let binary = std::fs::read(&source).expect("读取当前二进制");
     let archive = {
         use std::io::Write as _;

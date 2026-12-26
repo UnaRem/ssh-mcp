@@ -29,4 +29,5 @@ Status: resolved
   - `SSH_BRIDGE_UPDATE_BASE_URL` 限制为 HTTPS 或回环 HTTP（127.0.0.1/localhost/[::1]），并在 ADR/spec 中登记为测试/镜像覆盖。
   - 补齐 `.scratch/self-update/spec.md` 与 ADR-0006。
 - 未处理（非阻塞）：`update.rs` 与 `tests/cli.rs` 的本地 HTTP 测试桩重复；测试桩不在生产路径，保留各自隔离实现（单元与集成测试无法共享 `cfg(test)` 模块）。
+- 远程 CI / Release v0.4.0 的 Linux 失败根因：`tests/cli.rs` 把 Linux debug ELF（约 186 MB）以 Stored 方式塞进测试 zip，超过更新下载上限 128 MiB；改为 Unix 用输出同版本号的 shell 小脚本作候选（Windows 仍用真实 exe），两边都真实执行 `--version` 探测。修复后在 WSL Ubuntu 24.04 复跑 `cargo test --workspace` 全绿（lib 166、cdp 6、cli 17、integration 76、web_observer 11），目标用例从超限失败变为 0.11s 通过。
 
