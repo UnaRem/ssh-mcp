@@ -264,6 +264,7 @@ struct SystemProxy {
 
 impl SystemProxy {
     /// `ProxyServer` 可以是 `host:port`，也可以是 `http=...;https=...;socks=...`。
+    #[cfg(any(windows, test))]
     fn parse(server: &str, override_rules: &str) -> Option<Self> {
         let server = server.trim();
         if server.is_empty() {
@@ -316,6 +317,7 @@ impl SystemProxy {
     }
 }
 
+#[cfg(any(windows, test))]
 fn proxy_url_with_default_scheme(value: &str, default_scheme: &str) -> String {
     let value = value.trim();
     if value.contains("://") {
