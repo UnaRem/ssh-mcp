@@ -17,7 +17,8 @@
 - 先校验 SHA-256（缺失清单的旧 Release 带警告跳过以完成首次过渡），解包后运行新二进制 `--version` 做冒烟与版本比较；只升不降。
 - 只替换 `current_exe()`；不修改配置与 `config.example.toml`；不自动重启或杀进程。
 - 内置 HTTPS 客户端（ureq + rustls/ring）与 zip 解压依赖；不依赖系统 curl/unzip。
-- 测试/镜像可用 `SSH_BRIDGE_UPDATE_BASE_URL` 覆盖发布通道，仅允许 HTTPS 或回环 HTTP。
+- 测试/镜像可用 `SSH_BRIDGE_UPDATE_BASE_URL` 覆盖发布通道，仅允许 HTTPS 或回环 HTTP；覆盖时只尝试该地址。
+- 默认下载候选：官方直连优先，失败后依次尝试内置公共 GitHub 加速前缀（`gh-proxy.com`、`gh-proxy.org`、`edgeone.gh-proxy.org`、`github.tbap.top`、`gh.dpik.top`、`cdn.gh-proxy.com`、`ghfast.top`）。单个候选网络失败、404、清单无效、SHA-256 不匹配或解包失败时自动换下一个；全部失败汇总报错。第三方镜像可接触下载内容，清单与资产同源，只防损坏，不提供发布者签名。
 - 下载自动读取 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`（含小写），未配置代理时回退 Windows 系统代理（WinINET）；回环地址始终直连。`NO_PROXY` / `ProxyOverride` 按发布入口地址主机匹配，GitHub 重定向沿用同一代理。支持 HTTP 与 SOCKS 代理，IPv6 代理地址会明确报错。
 - 只做 `ssh-bridge update`，不做 `--check` / `--force`。
 - 验收条目见 [issue 01](issues/01-self-update.md)。

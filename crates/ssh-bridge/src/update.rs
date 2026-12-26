@@ -8,13 +8,25 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use semver::Version;
 use sha2::{Digest, Sha256};
 
 /// 固定名资产所在的发布通道；`releases/latest/download/<文件名>` 始终指向最新版。
 pub const RELEASE_BASE_URL: &str = "https://github.com/UnaRem/ssh-mcp/releases/latest/download";
+/// 直连失败时依次尝试的公共 GitHub 加速前缀；完整 GitHub URL 拼在前缀之后。
+///
+/// 公共镜像会失效或限速；单个候选失败（网络、404、校验失败或解包失败）会自动换下一个。
+pub const GITHUB_PROXY_PREFIXES: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://gh-proxy.org/",
+    "https://edgeone.gh-proxy.org/",
+    "https://github.tbap.top/",
+    "https://gh.dpik.top/",
+    "https://cdn.gh-proxy.com/",
+    "https://ghfast.top/",
+];
 /// 覆盖发布通道地址，供镜像与自动化测试使用。
 pub const RELEASE_BASE_URL_ENV: &str = "SSH_BRIDGE_UPDATE_BASE_URL";
 /// 发布流水线生成的校验和清单文件名。
@@ -28,6 +40,8 @@ pub const BINARY_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// 清单请求超时；直连入口卡住时尽快切换到下一个候选。
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// 单次 update 的下载总预算，防止慢速滴流无限拖住命令。
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 /// 新版本二进制 `--version` 冒烟的时间上限。
@@ -90,6 +104,8 @@ pub enum UpdateError {
     Proxy(String),
     #[error("下载 {url} 失败：{reason}")]
     Download { url: String, reason: String },
+    #[error("所有下载候选均失败：{0}")]
+    AllSourcesFailed(String),
     #[error("下载内容超过上限 {0} 字节")]
     TooLarge(u64),
     #[error("校验和清单无效：{0}")]
@@ -117,11 +133,12 @@ pub enum UpdateError {
 /// 一次更新的输入；把可变的环境因素显式传入，便于测试本地发布源与临时目标文件。
 #[derive(Debug, Clone)]
 struct UpdateOptions {
-    base_url: String,
+    /// 按顺序尝试的发布源基址；`SSH_BRIDGE_UPDATE_BASE_URL` 覆盖时只有一项。
+    base_urls: Vec<String>,
     executable: PathBuf,
     current_version: Version,
     platform: Platform,
-    /// 解析后的代理 URL；`None` 表示直连。
+    /// 测试注入的强制代理；生产为 `None`，按每个候选 URL 解析环境/系统代理。
     proxy: Option<String>,
 }
 
@@ -131,25 +148,36 @@ impl UpdateOptions {
         let executable = std::env::current_exe().map_err(|error| {
             UpdateError::Executable(format!("无法取得当前可执行文件路径：{error}"))
         })?;
-        let base_url = match std::env::var(RELEASE_BASE_URL_ENV)
+        let base_urls = match std::env::var(RELEASE_BASE_URL_ENV)
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
         {
-            Some(value) => validate_base_url(&value)?,
-            None => RELEASE_BASE_URL.to_string(),
+            Some(value) => vec![validate_base_url(&value)?],
+            None => default_release_base_urls(),
         };
-        let proxy = resolve_proxy(&base_url)?;
         let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
             .map_err(|error| UpdateError::Version(error.to_string()))?;
         Ok(Self {
-            base_url,
+            base_urls,
             executable,
             current_version,
             platform,
-            proxy,
+            proxy: None,
         })
     }
+}
+
+/// 直连官方发布通道优先，之后依次使用公共 GitHub 加速前缀。
+fn default_release_base_urls() -> Vec<String> {
+    let mut urls = Vec::with_capacity(1 + GITHUB_PROXY_PREFIXES.len());
+    urls.push(RELEASE_BASE_URL.to_string());
+    urls.extend(
+        GITHUB_PROXY_PREFIXES
+            .iter()
+            .map(|prefix| format!("{prefix}{RELEASE_BASE_URL}")),
+    );
+    urls
 }
 
 /// 镜像/测试覆盖只允许 HTTPS，或回环地址上的 HTTP。
@@ -575,46 +603,9 @@ fn run_with_probe(
         )));
     }
 
-    let agent = build_agent(options.proxy.as_deref())?;
-    let base = options.base_url.trim_end_matches('/');
-    let asset = options.platform.asset_name();
-    let manifest_url = format!("{base}/{CHECKSUM_ASSET}");
-    let mut warnings = Vec::new();
-    let manifest_text = match fetch(&agent, &manifest_url, CHECKSUM_MAX_BYTES, true)? {
-        Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
-            UpdateError::ChecksumFormat(format!("{CHECKSUM_ASSET} 不是 UTF-8 文本"))
-        })?),
-        None => {
-            warnings.push(format!(
-                "{CHECKSUM_ASSET} 缺失，跳过 SHA-256 校验（兼容旧 Release）"
-            ));
-            None
-        }
-    };
-    let expected = match &manifest_text {
-        Some(text) => Some(parse_checksum_manifest(text, asset)?),
-        None => None,
-    };
-
-    let archive_url = format!("{base}/{asset}");
-    let archive = fetch(&agent, &archive_url, ARCHIVE_MAX_BYTES, true)?.ok_or_else(|| {
-        UpdateError::Download {
-            url: archive_url.clone(),
-            reason: "发布资产不存在（HTTP 404）".to_string(),
-        }
-    })?;
-    if let Some(expected) = &expected {
-        let actual = sha256_hex(&archive);
-        if &actual != expected {
-            return Err(UpdateError::ChecksumMismatch {
-                asset: asset.to_string(),
-                expected: expected.clone(),
-                actual,
-            });
-        }
-    }
-
-    let binary = extract_binary(&archive, options.platform)?;
+    let downloaded = download_release(options)?;
+    let warnings = downloaded.warnings;
+    let binary = downloaded.binary;
     let candidate = write_candidate(&options.executable, &metadata, &binary)?;
     let latest = probe(candidate.path())?;
     let ordering = latest.cmp(&options.current_version);
@@ -649,6 +640,130 @@ fn run_with_probe(
     }
 }
 
+/// 下载并校验、解包后的发布内容。
+struct DownloadedRelease {
+    binary: Vec<u8>,
+    warnings: Vec<String>,
+}
+
+/// 依次尝试候选下载源；单个候选网络、校验或解包失败时自动换下一个。
+fn download_release(options: &UpdateOptions) -> Result<DownloadedRelease, UpdateError> {
+    let mut failures = Vec::new();
+    let deadline = Instant::now() + TOTAL_TIMEOUT;
+    for base in &options.base_urls {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            failures.push((
+                base.clone(),
+                UpdateError::Download {
+                    url: base.clone(),
+                    reason: format!(
+                        "超过单次更新下载总预算 {} 秒，未尝试",
+                        TOTAL_TIMEOUT.as_secs()
+                    ),
+                },
+            ));
+            continue;
+        }
+        let proxy = match &options.proxy {
+            Some(proxy) => Some(proxy.clone()),
+            None => resolve_proxy(base)?,
+        };
+        let agent = build_agent(proxy.as_deref())?;
+        // 只有官方直连入口（或显式单一覆盖）保留旧 Release 缺清单的兼容路径；
+        // 第三方镜像不能靠 404 清单绕开 SHA-256 校验。
+        let allow_missing_manifest = options.base_urls.len() == 1 || base == RELEASE_BASE_URL;
+        match download_from_base(
+            &agent,
+            base,
+            options.platform,
+            allow_missing_manifest,
+            remaining,
+        ) {
+            Ok(downloaded) => return Ok(downloaded),
+            Err(error) => failures.push((base.clone(), error)),
+        }
+    }
+    if failures.len() == 1 {
+        return Err(failures.pop().expect("单候选失败").1);
+    }
+    let details = failures
+        .iter()
+        .map(|(base, error)| format!("{base}：{error}"))
+        .collect::<Vec<_>>()
+        .join("；");
+    Err(UpdateError::AllSourcesFailed(details))
+}
+
+fn download_from_base(
+    agent: &ureq::Agent,
+    base: &str,
+    platform: Platform,
+    allow_missing_manifest: bool,
+    budget: Duration,
+) -> Result<DownloadedRelease, UpdateError> {
+    let deadline = Instant::now() + budget;
+    let base = base.trim_end_matches('/');
+    let asset = platform.asset_name();
+    let manifest_url = format!("{base}/{CHECKSUM_ASSET}");
+    let mut warnings = Vec::new();
+    let manifest_text = match fetch(
+        agent,
+        &manifest_url,
+        CHECKSUM_MAX_BYTES,
+        true,
+        MANIFEST_TIMEOUT.min(budget),
+    )? {
+        Some(bytes) => Some(String::from_utf8(bytes).map_err(|_| {
+            UpdateError::ChecksumFormat(format!("{CHECKSUM_ASSET} 不是 UTF-8 文本"))
+        })?),
+        None if allow_missing_manifest => {
+            warnings.push(format!(
+                "{CHECKSUM_ASSET} 缺失，跳过 SHA-256 校验（兼容旧 Release）"
+            ));
+            None
+        }
+        None => {
+            return Err(UpdateError::Download {
+                url: manifest_url,
+                reason: "缺少校验和清单（HTTP 404）".to_string(),
+            });
+        }
+    };
+    let expected = match &manifest_text {
+        Some(text) => Some(parse_checksum_manifest(text, asset)?),
+        None => None,
+    };
+
+    let archive_url = format!("{base}/{asset}");
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(UpdateError::Download {
+            url: archive_url,
+            reason: format!("超过单次更新下载总预算 {} 秒", TOTAL_TIMEOUT.as_secs()),
+        });
+    }
+    let archive =
+        fetch(agent, &archive_url, ARCHIVE_MAX_BYTES, true, remaining)?.ok_or_else(|| {
+            UpdateError::Download {
+                url: archive_url.clone(),
+                reason: "发布资产不存在（HTTP 404）".to_string(),
+            }
+        })?;
+    if let Some(expected) = &expected {
+        let actual = sha256_hex(&archive);
+        if &actual != expected {
+            return Err(UpdateError::ChecksumMismatch {
+                asset: asset.to_string(),
+                expected: expected.clone(),
+                actual,
+            });
+        }
+    }
+    let binary = extract_binary(&archive, platform)?;
+    Ok(DownloadedRelease { binary, warnings })
+}
+
 fn build_agent(proxy: Option<&str>) -> Result<ureq::Agent, UpdateError> {
     let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(CONNECT_TIMEOUT)
@@ -670,8 +785,9 @@ fn fetch(
     url: &str,
     limit: u64,
     allow_not_found: bool,
+    timeout: Duration,
 ) -> Result<Option<Vec<u8>>, UpdateError> {
-    let response = match agent.get(url).call() {
+    let response = match agent.get(url).timeout(timeout).call() {
         Ok(response) => response,
         Err(ureq::Error::Status(404, _)) if allow_not_found => return Ok(None),
         Err(ureq::Error::Status(code, _)) => {
@@ -1216,7 +1332,7 @@ mod tests {
 
     fn options(server: &TestServer, executable: PathBuf) -> UpdateOptions {
         UpdateOptions {
-            base_url: server.base_url.clone(),
+            base_urls: vec![server.base_url.clone()],
             executable,
             current_version: Version::parse("0.3.0").expect("当前版本"),
             platform: Platform::WindowsX64,
@@ -1261,6 +1377,26 @@ mod tests {
                 matches!(validate_base_url(bad), Err(UpdateError::InvalidBaseUrl(_))),
                 "应拒绝 {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn default_release_candidates_put_official_first_and_validate_proxy_prefixes() {
+        let urls = default_release_base_urls();
+        assert_eq!(urls[0], RELEASE_BASE_URL);
+        assert_eq!(urls.len(), 1 + GITHUB_PROXY_PREFIXES.len());
+        assert!(
+            GITHUB_PROXY_PREFIXES
+                .iter()
+                .all(|prefix| prefix.starts_with("https://") && prefix.ends_with('/')),
+            "代理前缀必须是带尾部斜杠的 HTTPS 地址：{GITHUB_PROXY_PREFIXES:?}"
+        );
+        assert_eq!(
+            urls[1],
+            "https://gh-proxy.com/https://github.com/UnaRem/ssh-mcp/releases/latest/download"
+        );
+        for url in &urls {
+            assert!(validate_base_url(url).is_ok(), "候选地址应合法：{url}");
         }
     }
 
@@ -1453,7 +1589,7 @@ mod tests {
         );
         let server = TestServer::start(release_responses(archive, Some(manifest)));
         let mut options = options(&server, executable.clone());
-        options.base_url = "http://updates.invalid".to_string();
+        options.base_urls = vec!["http://updates.invalid".to_string()];
         options.proxy = Some(server.base_url.clone());
         let report = run_with_probe(&options, |_| Ok(Version::parse("9.9.9").expect("新版本")))
             .expect("经代理更新成功");
@@ -1742,6 +1878,111 @@ mod tests {
     }
 
     #[test]
+    fn update_falls_back_to_next_candidate_after_download_failure() {
+        let dir = TestDir::new("fallback-download");
+        let executable = temp_executable(&dir);
+        let archive = zip_with(&[("ssh-bridge.exe", b"FALLBACK_NEW")]);
+        let manifest = format!(
+            "{}  {}\n",
+            sha256_hex(&archive),
+            Platform::WindowsX64.asset_name()
+        );
+        let server = TestServer::start(release_responses(archive, Some(manifest)));
+        let mut options = options(&server, executable.clone());
+        options.base_urls = vec![
+            format!("{}/broken", server.base_url),
+            server.base_url.clone(),
+        ];
+        let report = run_with_probe(&options, |_| Ok(Version::parse("9.9.9").expect("新版本")))
+            .expect("第二个候选应成功");
+        assert!(matches!(report.outcome, UpdateOutcome::Applied { .. }));
+        assert_eq!(
+            fs::read(&executable).expect("读取更新后文件"),
+            b"FALLBACK_NEW"
+        );
+        let requests = server.requests();
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("GET /broken/SHA256SUMS.txt ")),
+            "应先尝试第一个候选：{requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("GET /SHA256SUMS.txt ")),
+            "失败后应切换到第二个候选：{requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|line| line.starts_with("GET /broken/ssh-bridge-")),
+            "镜像缺少清单时不应跳过校验直接下载资产：{requests:?}"
+        );
+    }
+
+    #[test]
+    fn update_falls_back_to_next_candidate_after_checksum_mismatch() {
+        let dir = TestDir::new("fallback-checksum");
+        let executable = temp_executable(&dir);
+        let bad_archive = zip_with(&[("ssh-bridge.exe", b"BAD")]);
+        let bad_manifest = format!(
+            "{}  {}\n",
+            "0".repeat(64),
+            Platform::WindowsX64.asset_name()
+        );
+        let bad_server = TestServer::start(release_responses(bad_archive, Some(bad_manifest)));
+        let good_archive = zip_with(&[("ssh-bridge.exe", b"GOOD")]);
+        let good_manifest = format!(
+            "{}  {}\n",
+            sha256_hex(&good_archive),
+            Platform::WindowsX64.asset_name()
+        );
+        let good_server = TestServer::start(release_responses(good_archive, Some(good_manifest)));
+        let mut options = options(&good_server, executable.clone());
+        options.base_urls = vec![bad_server.base_url.clone(), good_server.base_url.clone()];
+        let report = run_with_probe(&options, |_| Ok(Version::parse("9.9.9").expect("新版本")))
+            .expect("校验失败的候选后应尝试下一个");
+        assert!(matches!(report.outcome, UpdateOutcome::Applied { .. }));
+        assert_eq!(fs::read(&executable).expect("读取更新后文件"), b"GOOD");
+        assert!(
+            bad_server
+                .requests()
+                .iter()
+                .any(|line| line.contains(Platform::WindowsX64.asset_name())),
+            "坏候选应完成到校验阶段"
+        );
+        assert!(
+            good_server
+                .requests()
+                .iter()
+                .any(|line| line.contains("SHA256SUMS.txt")),
+            "应继续尝试好候选"
+        );
+    }
+
+    #[test]
+    fn update_reports_all_candidate_failures_when_every_source_fails() {
+        let dir = TestDir::new("all-sources-failed");
+        let executable = temp_executable(&dir);
+        let server = TestServer::start(HashMap::new());
+        let mut options = options(&server, executable.clone());
+        options.base_urls = vec![
+            format!("{}/first", server.base_url),
+            format!("{}/second", server.base_url),
+        ];
+        let error = run_with_probe(&options, |_| panic!("全部失败时不应探测"))
+            .expect_err("所有候选失败应报错");
+        assert!(matches!(error, UpdateError::AllSourcesFailed(_)), "{error}");
+        let text = error.to_string();
+        assert!(
+            text.contains("/first/SHA256SUMS.txt") && text.contains("/second/SHA256SUMS.txt"),
+            "错误应汇总每个候选：{text}"
+        );
+        assert_eq!(fs::read(&executable).expect("读取旧文件"), b"OLD");
+    }
+
+    #[test]
     fn update_fails_when_manifest_or_archive_is_missing() {
         let dir = TestDir::new("missing");
         let executable = temp_executable(&dir);
@@ -1774,6 +2015,7 @@ mod tests {
             &format!("{}/big", server.base_url),
             CHECKSUM_MAX_BYTES,
             false,
+            TOTAL_TIMEOUT,
         )
         .expect_err("超限响应应拒绝");
         assert!(matches!(error, UpdateError::TooLarge(_)));
