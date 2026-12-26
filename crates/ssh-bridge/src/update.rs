@@ -406,18 +406,17 @@ fn url_target(url: &str) -> Option<(String, String, u16)> {
 }
 
 fn split_rule_host_port(rule: &str) -> (String, Option<u16>) {
-    if let Some(after_bracket) = rule.strip_prefix('[') {
-        if let Some((host, tail)) = after_bracket.split_once(']') {
-            let port = tail.strip_prefix(':').and_then(|value| value.parse().ok());
-            return (host.to_string(), port);
-        }
+    if let Some(after_bracket) = rule.strip_prefix('[')
+        && let Some((host, tail)) = after_bracket.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|value| value.parse().ok());
+        return (host.to_string(), port);
     }
-    if let Some((host, port_text)) = rule.rsplit_once(':') {
-        if !host.contains(':') {
-            if let Ok(port) = port_text.parse::<u16>() {
-                return (host.to_string(), Some(port));
-            }
-        }
+    if let Some((host, port_text)) = rule.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port_text.parse::<u16>()
+    {
+        return (host.to_string(), Some(port));
     }
     (rule.to_string(), None)
 }
@@ -452,10 +451,11 @@ fn no_proxy_matches(host: &str, port: u16, rules: &[String]) -> bool {
         if host == domain || host.ends_with(&format!(".{domain}")) {
             return true;
         }
-        if let Some(suffix) = rule_host.strip_prefix('*') {
-            if !suffix.is_empty() && host.ends_with(suffix) {
-                return true;
-            }
+        if let Some(suffix) = rule_host.strip_prefix('*')
+            && !suffix.is_empty()
+            && host.ends_with(suffix)
+        {
+            return true;
         }
     }
     false
