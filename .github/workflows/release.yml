@@ -212,6 +212,10 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -238,13 +242,26 @@ jobs:
           cat dist/SHA256SUMS.txt
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
+      - name: 生成发布说明（按上个 tag 到 HEAD 的提交内容）
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/generate_release_notes.py \
+            --version "$RELEASE_VERSION" \
+            --repository "$GITHUB_REPOSITORY" \
+            --output release-notes.md
+          cat release-notes.md
+
       - name: 创建 tag 并挂 Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.version.outputs.version }}
           target_commitish: ${{ github.sha }}
           name: ssh-bridge v${{ needs.version.outputs.version }}
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           files: |
             dist/*.zip
             dist/SHA256SUMS.txt
