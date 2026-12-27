@@ -139,9 +139,290 @@ fn check_config_passes_with_empty_config_and_writes_nothing() {
         stdout.contains("result: ok errors=0 warnings=0"),
         "末行应是可解析的结论：{stdout}"
     );
+    assert!(
+        stdout.contains("retention_days=30") && stdout.contains("max_total_bytes=52428800"),
+        "自检应展示审计保留策略：{stdout}"
+    );
     // 只读：不启动观察页、不写审计、不建落盘目录。
     assert!(!sandbox.path("audit.jsonl").exists(), "自检不能写审计文件");
     assert!(!sandbox.path("scrollback").exists(), "自检不能创建落盘目录");
+}
+
+fn run_with_home(sandbox: &Sandbox, home: &Path, args: &[&str]) -> Output {
+    let mut command = sandbox.command();
+    command.env_remove("SSH_BRIDGE_AUDIT").env("HOME", home);
+    command
+        .args(args)
+        .output()
+        .expect("运行隔离 home 的 ssh-bridge 子进程")
+}
+
+fn set_old_mtime(path: &Path, seconds_ago: u64) {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("打开待设置时间文件");
+    let modified = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds_ago);
+    file.set_modified(modified).expect("设置旧修改时间");
+}
+
+#[test]
+fn gc_help_and_argument_errors_are_explicit() {
+    let sandbox = Sandbox::new("gc-args");
+    let help = run(&sandbox, &["gc", "--help"]);
+    assert!(help.status.success(), "stderr={}", stderr_of(&help));
+    assert!(stdout_of(&help).contains("用法: ssh-bridge gc"));
+    assert!(stderr_of(&help).is_empty());
+
+    for args in [
+        vec!["gc", "--bogus"],
+        vec!["gc", "--audit-dir"],
+        vec!["gc", "--dry-run", "--dry-run"],
+        vec!["gc", "--audit-dir", "a", "--audit-dir", "b"],
+    ] {
+        let output = run(&sandbox, &args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "args={args:?} stdout={}\nstderr={}",
+            stdout_of(&output),
+            stderr_of(&output)
+        );
+        assert!(!stderr_of(&output).is_empty(), "args={args:?}");
+    }
+
+    let missing = run(
+        &sandbox,
+        &[
+            "gc",
+            "--audit-dir",
+            sandbox.path("no-such-dir").to_str().unwrap(),
+        ],
+    );
+    assert!(!missing.status.success());
+    assert!(
+        stderr_of(&missing).contains("清理失败") && stderr_of(&missing).contains("不可用"),
+        "stderr={}",
+        stderr_of(&missing)
+    );
+}
+
+#[test]
+fn gc_rejects_invalid_policy_config_before_touching_files() {
+    let sandbox = Sandbox::new("gc-bad-policy");
+    sandbox.write("policy.toml", "[audit]\nretention_days = 4000\n");
+    let dir = sandbox.path("audit-dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("audit-123.jsonl");
+    std::fs::write(&old, b"old").unwrap();
+    set_old_mtime(&old, 40 * 86_400);
+    let output = run(&sandbox, &["gc", "--audit-dir", dir.to_str().unwrap()]);
+    assert!(!output.status.success());
+    assert!(
+        stderr_of(&output).contains("策略配置无法加载")
+            && stderr_of(&output).contains("retention_days"),
+        "stderr={}",
+        stderr_of(&output)
+    );
+    assert!(old.exists(), "非法策略不应清理任何文件");
+}
+
+#[test]
+fn gc_audit_dir_dry_run_then_prunes_only_generated_old_files() {
+    let sandbox = Sandbox::new("gc-audit-dir");
+    sandbox.write(
+        "policy.toml",
+        "[audit]\nretention_days = 30\nmax_total_bytes = 0\n",
+    );
+    let dir = sandbox.path("custom-audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("audit-123.jsonl");
+    let rotated_old = dir.join("audit-456.jsonl.1");
+    let recent = dir.join("audit-789.jsonl");
+    let unrelated = dir.join("notes.txt");
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&rotated_old, b"old rotated").unwrap();
+    std::fs::write(&recent, b"recent").unwrap();
+    std::fs::write(&unrelated, b"keep").unwrap();
+    set_old_mtime(&old, 40 * 86_400);
+    set_old_mtime(&rotated_old, 40 * 86_400);
+
+    let dry = run(
+        &sandbox,
+        &["gc", "--dry-run", "--audit-dir", dir.to_str().unwrap()],
+    );
+    let dry_out = stdout_of(&dry);
+    assert!(dry.status.success(), "stderr={}", stderr_of(&dry));
+    assert!(dry_out.contains("dry-run"));
+    assert!(dry_out.contains("计划删除审计文件: 2 个"));
+    assert!(dry_out.contains("audit-123.jsonl"));
+    assert!(dry_out.contains("audit-456.jsonl.1"));
+    assert!(old.exists() && rotated_old.exists(), "dry-run 不得删除文件");
+
+    let apply = run(&sandbox, &["gc", "--audit-dir", dir.to_str().unwrap()]);
+    let apply_out = stdout_of(&apply);
+    assert!(apply.status.success(), "stderr={}", stderr_of(&apply));
+    assert!(apply_out.contains("删除审计文件: 2 个"), "{apply_out}");
+    assert!(!old.exists());
+    assert!(!rotated_old.exists());
+    assert!(recent.exists(), "未过期文件应保留");
+    assert!(unrelated.exists(), "非生成文件不得触碰");
+}
+
+#[test]
+fn gc_default_migrates_legacy_audit_and_archives_single_file() {
+    let sandbox = Sandbox::new("gc-default-migrate");
+    let home = sandbox.path("home");
+    let state_root = home.join(".ssh_bridge");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let legacy_root_audit = state_root.join("audit-321.jsonl");
+    let legacy_single = state_root.join("audit.jsonl");
+    std::fs::write(&legacy_root_audit, b"legacy process audit\n").unwrap();
+    std::fs::write(&legacy_single, b"legacy single audit\n").unwrap();
+
+    let dry = run_with_home(&sandbox, &home, &["gc", "--dry-run"]);
+    let dry_out = stdout_of(&dry);
+    assert!(dry.status.success(), "stderr={}", stderr_of(&dry));
+    assert!(dry_out.contains("迁移: 2 个"), "{dry_out}");
+    assert!(legacy_root_audit.exists(), "dry-run 不应移动旧审计");
+    assert!(legacy_single.exists(), "dry-run 不应移动旧单文件");
+
+    let apply = run_with_home(&sandbox, &home, &["gc"]);
+    let apply_out = stdout_of(&apply);
+    assert!(apply.status.success(), "stderr={}", stderr_of(&apply));
+    assert!(apply_out.contains("清理完成"), "{apply_out}");
+    assert!(!legacy_root_audit.exists());
+    assert!(!legacy_single.exists());
+    assert!(state_root.join("audit").join("audit-321.jsonl").exists());
+    assert!(state_root.join("legacy").join("audit.jsonl").exists());
+}
+
+#[test]
+fn serve_startup_migrates_legacy_state_before_mcp_session() {
+    let sandbox = Sandbox::new("serve-startup-migrate");
+    let home = sandbox.path("home");
+    let state_root = home.join(".ssh_bridge");
+    std::fs::create_dir_all(&state_root).unwrap();
+    std::fs::write(state_root.join("audit-44.jsonl"), b"legacy\n").unwrap();
+    std::fs::write(state_root.join("audit.jsonl"), b"single\n").unwrap();
+
+    let mut command = sandbox.command();
+    command
+        .env_remove("SSH_BRIDGE_AUDIT")
+        .env("HOME", &home)
+        .env("SSH_BRIDGE_WEB_PORT", "0")
+        .stdin(Stdio::null());
+    let output = command.output().expect("启动 serve 子进程");
+    assert!(
+        !stderr_of(&output).contains("维护警告"),
+        "迁移不应产生警告：{}",
+        stderr_of(&output)
+    );
+    assert!(state_root.join("audit").join("audit-44.jsonl").exists());
+    assert!(state_root.join("legacy").join("audit.jsonl").exists());
+    assert!(!state_root.join("audit-44.jsonl").exists());
+    // stdin EOF 会让 MCP 初始化失败退出，但维护已在会话读取前执行完。
+    assert!(
+        !output.status.success(),
+        "无初始化请求时 MCP 服务应退出失败：stderr={}",
+        stderr_of(&output)
+    );
+}
+
+#[test]
+fn serve_startup_with_invalid_policy_skips_legacy_migration_and_cleanup() {
+    let sandbox = Sandbox::new("serve-invalid-policy-skip");
+    sandbox.write("policy.toml", "[audit]\nretention_days = 4000\n");
+    let home = sandbox.path("home");
+    let state_root = home.join(".ssh_bridge");
+    std::fs::create_dir_all(state_root.join("audit")).unwrap();
+    let expired = state_root.join("audit").join("audit-11.jsonl");
+    let legacy_root = state_root.join("audit-12.jsonl");
+    std::fs::write(&expired, b"expired\n").unwrap();
+    std::fs::write(&legacy_root, b"legacy\n").unwrap();
+    set_old_mtime(&expired, 40 * 86_400);
+
+    let mut command = sandbox.command();
+    command
+        .env_remove("SSH_BRIDGE_AUDIT")
+        .env("HOME", &home)
+        .env("SSH_BRIDGE_WEB_PORT", "0")
+        .stdin(Stdio::null());
+    let output = command.output().expect("启动 serve 子进程");
+    assert!(
+        stderr_of(&output).contains("跳过启动迁移与审计保留清理"),
+        "stderr={}",
+        stderr_of(&output)
+    );
+    assert!(expired.exists(), "策略非法时不得按默认规则删除审计");
+    assert!(legacy_root.exists(), "策略非法时不得迁移旧审计");
+}
+
+#[test]
+fn serve_startup_prunes_expired_default_audit_files() {
+    let sandbox = Sandbox::new("serve-startup-prune");
+    sandbox.write(
+        "policy.toml",
+        "[audit]\nretention_days = 30\nmax_total_bytes = 0\n",
+    );
+    let home = sandbox.path("home");
+    let audit_dir = home.join(".ssh_bridge").join("audit");
+    std::fs::create_dir_all(&audit_dir).unwrap();
+    let expired = audit_dir.join("audit-11.jsonl");
+    let recent = audit_dir.join("audit-22.jsonl");
+    std::fs::write(&expired, b"expired\n").unwrap();
+    std::fs::write(&recent, b"recent\n").unwrap();
+    set_old_mtime(&expired, 40 * 86_400);
+
+    let mut command = sandbox.command();
+    command
+        .env_remove("SSH_BRIDGE_AUDIT")
+        .env("HOME", &home)
+        .env("SSH_BRIDGE_WEB_PORT", "0")
+        .stdin(Stdio::null());
+    let output = command.output().expect("启动 serve 子进程");
+    assert!(
+        !stderr_of(&output).contains("维护警告"),
+        "stderr={}",
+        stderr_of(&output)
+    );
+    assert!(!expired.exists(), "启动应清理过期默认审计文件");
+    assert!(recent.exists(), "未过期审计文件应保留");
+}
+
+#[test]
+fn gc_audit_dir_respects_zero_retention_switches() {
+    let sandbox = Sandbox::new("gc-zero-retention");
+    sandbox.write(
+        "policy.toml",
+        "[audit]\nretention_days = 0\nmax_total_bytes = 0\n",
+    );
+    let dir = sandbox.path("audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("audit-123.jsonl");
+    std::fs::write(&old, b"old\n").unwrap();
+    set_old_mtime(&old, 400 * 86_400);
+    let output = run(&sandbox, &["gc", "--audit-dir", dir.to_str().unwrap()]);
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(stdout_of(&output).contains("删除审计文件: 0 个"));
+    assert!(old.exists(), "0/0 应关闭全部保留清理");
+}
+
+#[test]
+fn check_config_does_not_migrate_legacy_state() {
+    let sandbox = Sandbox::new("check-readonly-state");
+    let home = sandbox.path("home");
+    let state_root = home.join(".ssh_bridge");
+    std::fs::create_dir_all(&state_root).unwrap();
+    let legacy = state_root.join("audit-9.jsonl");
+    std::fs::write(&legacy, b"keep").unwrap();
+    let output = run_with_home(&sandbox, &home, &["--check-config"]);
+    assert!(output.status.success(), "stderr={}", stderr_of(&output));
+    assert!(legacy.exists(), "--check-config 不得迁移或删除旧状态");
+    assert!(
+        !state_root.join("audit").exists(),
+        "--check-config 不得建目录"
+    );
 }
 
 #[test]

@@ -346,6 +346,19 @@ impl SshBridge {
             Ok(policy) => policy.audit().clone(),
             Err(_) => crate::audit::AuditSettings::default().with_env(),
         };
+        // 策略配置无法加载时不能退回默认保留规则去删旧审计：跳过迁移与保留清理，
+        // 只保留后续审计写入的默认路径；生命周期错误已在上方输出。
+        match &policy {
+            Ok(policy) => {
+                let report = crate::maintenance::startup_for_current(policy.audit());
+                for warning in report.startup_warnings() {
+                    eprintln!("维护警告：{warning}");
+                }
+            }
+            Err(_) => {
+                eprintln!("维护警告：策略配置无法加载，跳过启动迁移与审计保留清理");
+            }
+        }
         let scrollback = match &policy {
             Ok(policy) => policy.scrollback().clone(),
             Err(_) => ScrollbackSettings::default(),

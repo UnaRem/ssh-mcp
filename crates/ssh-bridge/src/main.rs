@@ -1,5 +1,6 @@
 //! 常驻 SSH 桥的可执行入口：无参数时以 stdio 起 MCP 服务；
-//! `--version` 只打印版本，`--check-config` 只读校验本机配置，`update` 更新当前二进制。
+//! `--version` 只打印版本，`--check-config` 只读校验本机配置，`update` 更新当前二进制，
+//! `gc` 执行运行产物清理与旧布局迁移。
 
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -8,11 +9,21 @@ use ssh_bridge::known_hosts::HostKeyPolicy;
 
 const USAGE: &str = "用法: ssh-bridge [--version] [--check-config] [--host-key tofu|strict]
        ssh-bridge update
+       ssh-bridge gc [--dry-run] [--audit-dir <dir>]
 
 无参数时以 stdio 起 MCP 服务。--check-config 只加载并校验本机配置（策略、审计、落盘、
 Web、凭据与 ~/.ssh/config），不连远端、不起 Web、不进 MCP；有错误时以非零退出码结束。
 host key 默认 tofu（首次记录），strict 只接受已记录指纹。
-update 从 GitHub Releases 下载当前平台最新发布包并替换当前可执行文件，需重启 MCP 进程生效。";
+update 从 GitHub Releases 下载当前平台最新发布包并替换当前可执行文件，需重启 MCP 进程生效。
+gc 清理默认审计目录中的过期生成审计文件与更新器瞬态文件，并迁移旧布局；--dry-run 只预览。";
+
+const GC_USAGE: &str = "用法: ssh-bridge gc [--dry-run] [--audit-dir <dir>]
+
+默认执行与 MCP 启动相同的维护：迁移旧审计/旧配置、清理默认审计目录中超过
+[audit] retention_days / max_total_bytes 的生成文件、清理更新器瞬态文件。
+--dry-run 只报告计划动作，不创建目录、不移动或删除文件。
+--audit-dir <dir> 只处理指定审计目录中的生成审计文件，不执行默认状态迁移。
+单个文件被占用或无权限时跳过并在摘要中列出，不影响其他项。";
 
 const UPDATE_USAGE: &str = "用法: ssh-bridge update
 
@@ -30,7 +41,10 @@ fn main() -> ExitCode {
         args.remove(0);
         return update_command(&args);
     }
-    ssh_bridge::update::cleanup_stale_update_files_for_current();
+    if args.first().map(String::as_str) == Some("gc") {
+        args.remove(0);
+        return gc_command(&args);
+    }
     let command = match parse_args(args.into_iter()) {
         Ok(Some(command)) => command,
         Ok(None) => return ExitCode::SUCCESS,
@@ -42,6 +56,85 @@ fn main() -> ExitCode {
     match command {
         Command::CheckConfig => check_config(),
         Command::Serve(options) => serve(options.host_key_policy),
+    }
+}
+
+fn gc_command(args: &[String]) -> ExitCode {
+    if args.len() == 1 && matches!(args[0].as_str(), "--help" | "-h") {
+        println!("{GC_USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let mut dry_run = false;
+    let mut audit_dir: Option<std::path::PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--dry-run" => {
+                if dry_run {
+                    eprintln!("gc 参数重复：--dry-run\n\n{GC_USAGE}");
+                    return ExitCode::from(2);
+                }
+                dry_run = true;
+            }
+            "--audit-dir" => {
+                if audit_dir.is_some() {
+                    eprintln!("gc 参数重复：--audit-dir\n\n{GC_USAGE}");
+                    return ExitCode::from(2);
+                }
+                index += 1;
+                let Some(value) = args.get(index) else {
+                    eprintln!("gc 缺少 --audit-dir 的目录值\n\n{GC_USAGE}");
+                    return ExitCode::from(2);
+                };
+                if value.is_empty() || value.starts_with("--") {
+                    eprintln!("gc 缺少 --audit-dir 的目录值\n\n{GC_USAGE}");
+                    return ExitCode::from(2);
+                }
+                audit_dir = Some(std::path::PathBuf::from(value));
+            }
+            other if other.starts_with("--audit-dir=") => {
+                if audit_dir.is_some() {
+                    eprintln!("gc 参数重复：--audit-dir\n\n{GC_USAGE}");
+                    return ExitCode::from(2);
+                }
+                let value = &other["--audit-dir=".len()..];
+                if value.is_empty() {
+                    eprintln!("gc 的 --audit-dir 不能为空\n\n{GC_USAGE}");
+                    return ExitCode::from(2);
+                }
+                audit_dir = Some(std::path::PathBuf::from(value));
+            }
+            "--help" | "-h" => {
+                eprintln!("gc 的 --help 只能单独使用\n\n{GC_USAGE}");
+                return ExitCode::from(2);
+            }
+            other => {
+                eprintln!("gc 未知参数：{other}\n\n{GC_USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        index += 1;
+    }
+
+    let policy_path = ssh_bridge::policy::default_config_path();
+    let policy = match ssh_bridge::policy::PolicyConfig::load(&policy_path) {
+        Ok(policy) => policy,
+        Err(error) => {
+            eprintln!("清理失败：策略配置无法加载：{error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = ssh_bridge::maintenance::GcOptions { dry_run, audit_dir };
+    match ssh_bridge::maintenance::gc_for_current(policy.audit(), &options) {
+        Ok(report) => {
+            print!("{}", report.render_gc());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("清理失败：{error}");
+            ExitCode::FAILURE
+        }
     }
 }
 

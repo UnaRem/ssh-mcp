@@ -59,11 +59,15 @@
 //! command = "docker"
 //! args_prefix = ["rm"]
 //!
-//! # 审计日志（可选）。默认 ~/.ssh_bridge/audit-<pid>.jsonl、8 MiB 轮转；
+//! # 审计日志（可选）。默认 ~/.ssh_bridge/audit/audit-<pid>.jsonl、8 MiB 轮转；
+//! # retention_days 默认 30（0..=3650，0 关闭按时间清理），
+//! # max_total_bytes 默认 52428800（0..=1 TiB，0 关闭按总量清理）。
 //! # 环境变量 SSH_BRIDGE_AUDIT 覆盖 path（测试用临时目录）。
 //! [audit]
 //! path = "/var/lib/ssh_bridge/audit.jsonl"
 //! max_bytes = 8388608
+//! retention_days = 30
+//! max_total_bytes = 52428800
 //!
 //! # 回看缓冲（可选）：每个终端每个输出流在内存里保留最近 max_lines 行，
 //! # 超出的最旧行追加到 spill_dir 下的 <host>__<terminal>__<stream>.log。
@@ -445,7 +449,24 @@ impl PolicyConfig {
         let redlines = parse_redlines(raw.redlines.unwrap_or_default(), "全局")?;
         let transfer = parse_transfer(raw.transfer)?;
         let audit = match raw.audit {
-            Some(raw) => AuditSettings::from_section(raw.path.as_deref(), raw.max_bytes)?,
+            Some(raw) => {
+                let retention_days = parse_bounded_integer(
+                    raw.retention_days,
+                    "audit.retention_days",
+                    crate::audit::MAX_RETENTION_DAYS,
+                )?;
+                let max_total_bytes = parse_bounded_integer(
+                    raw.max_total_bytes,
+                    "audit.max_total_bytes",
+                    crate::audit::MAX_TOTAL_BYTES_LIMIT,
+                )?;
+                AuditSettings::from_section(
+                    raw.path.as_deref(),
+                    raw.max_bytes,
+                    retention_days,
+                    max_total_bytes,
+                )?
+            }
             None => AuditSettings::default(),
         };
         let scrollback = match raw.scrollback {
@@ -865,6 +886,28 @@ struct RawScrollback {
 struct RawAudit {
     path: Option<String>,
     max_bytes: Option<u64>,
+    retention_days: Option<toml::Value>,
+    max_total_bytes: Option<toml::Value>,
+}
+
+/// 把 TOML 整数字段解析为带字段名与范围的非负整数；负数、非整数直接报范围
+/// 错误，超上界交由上层统一校验。
+fn parse_bounded_integer(
+    value: Option<toml::Value>,
+    field: &str,
+    max: u64,
+) -> Result<Option<u64>, String> {
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Integer(number)) if number >= 0 => {
+            let value = number as u64;
+            if value > max {
+                return Err(format!("{field} 必须在 0..={max} 之间，收到 {value}"));
+            }
+            Ok(Some(value))
+        }
+        Some(other) => Err(format!("{field} 必须是非负整数（0..={max}），收到 {other}")),
+    }
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -3469,7 +3512,10 @@ command = "ls"
             );
             assert_denied(
                 &config,
-                &format!("echo x >> ~/.ssh_bridge/audit-{}.jsonl", std::process::id()),
+                &format!(
+                    "echo x >> ~/.ssh_bridge/audit/audit-{}.jsonl",
+                    std::process::id()
+                ),
                 "redline:audit-write",
             );
         }
@@ -3493,6 +3539,35 @@ command = "ls"
         let defaults = PolicyConfig::parse("mode = \"blacklist\"\n").expect("省略 [audit]");
         assert_eq!(defaults.audit().max_bytes, crate::audit::DEFAULT_MAX_BYTES);
         assert_eq!(defaults.audit().path, crate::audit::default_path());
+        assert_eq!(
+            defaults.audit().retention_days,
+            crate::audit::DEFAULT_RETENTION_DAYS
+        );
+        assert_eq!(
+            defaults.audit().max_total_bytes,
+            crate::audit::DEFAULT_MAX_TOTAL_BYTES
+        );
+
+        let config =
+            PolicyConfig::parse("[audit]\nretention_days = 7\nmax_total_bytes = 1048576\n")
+                .expect("合法保留配置");
+        assert_eq!(config.audit().retention_days, 7);
+        assert_eq!(config.audit().max_total_bytes, 1_048_576);
+
+        for (field, content) in [
+            ("retention_days", "[audit]\nretention_days = 3651\n"),
+            ("retention_days", "[audit]\nretention_days = -1\n"),
+            ("retention_days", "[audit]\nretention_days = \"30\"\n"),
+            (
+                "max_total_bytes",
+                "[audit]\nmax_total_bytes = 1099511627777\n",
+            ),
+            ("max_total_bytes", "[audit]\nmax_total_bytes = -1\n"),
+            ("max_total_bytes", "[audit]\nmax_total_bytes = 1.5\n"),
+        ] {
+            let error = PolicyConfig::parse(content).expect_err("非法保留配置必须拒绝");
+            assert!(error.contains(field), "{field}: {error}");
+        }
     }
 
     #[test]

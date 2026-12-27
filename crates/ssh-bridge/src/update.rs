@@ -1111,10 +1111,11 @@ fn replace_executable(executable: &Path, candidate: &Path) -> Result<(), UpdateE
     }
 }
 
-/// 清理之前中断或替换留下的候选文件与旧备份；只匹配本工具生成的严格命名。
-fn cleanup_stale_files(executable: &Path) {
+/// 枚举之前中断或替换留下的候选文件与旧备份；只匹配本工具生成的严格命名，
+/// 不触碰用户手工保留的 `.bak`、版本号后缀或其他文件。
+pub(crate) fn stale_update_file_paths(executable: &Path) -> Vec<PathBuf> {
     let Some(parent) = executable.parent() else {
-        return;
+        return Vec::new();
     };
     let stem = executable
         .file_stem()
@@ -1125,14 +1126,26 @@ fn cleanup_stale_files(executable: &Path) {
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty());
     let Ok(entries) = fs::read_dir(parent) else {
-        return;
+        return Vec::new();
     };
+    let mut paths = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if is_generated_update_file(&name, stem, extension) {
-            let _ = fs::remove_file(entry.path());
+        if is_generated_update_file(&name, stem, extension)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            paths.push(entry.path());
         }
+    }
+    paths.sort();
+    paths
+}
+
+/// 清理之前中断或替换留下的候选文件与旧备份；只匹配本工具生成的严格命名。
+pub(crate) fn cleanup_stale_files(executable: &Path) {
+    for path in stale_update_file_paths(executable) {
+        let _ = fs::remove_file(path);
     }
 }
 

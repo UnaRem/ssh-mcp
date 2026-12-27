@@ -230,9 +230,11 @@ fn check_policy(report: &mut Report) {
         audit_level,
         "audit",
         format!(
-            "{} max_bytes={}{}{}",
+            "{} max_bytes={} retention_days={} max_total_bytes={}{}{}",
             audit.path.display(),
             audit.max_bytes,
+            audit.retention_days,
+            audit.max_total_bytes,
             dir_note(audit.path.parent()),
             if audit_level == Level::Error {
                 "；SSH_BRIDGE_AUDIT 覆盖后不是绝对路径"

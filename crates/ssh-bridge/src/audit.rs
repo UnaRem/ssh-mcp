@@ -1,8 +1,10 @@
 //! 审计日志：每次工具调用追加一行 JSON，只追加、按大小轮转，模型没有写入通道。
 //!
-//! - 位置：默认 `~/.ssh_bridge/audit-<pid>.jsonl`（每个桥进程一份，避免多进程
+//! - 位置：默认 `~/.ssh_bridge/audit/audit-<pid>.jsonl`（每个桥进程一份，避免多进程
 //!   共用文件时轮转与追加互相踩）；配置里 `[audit] path` 可改，
 //!   环境变量 `SSH_BRIDGE_AUDIT` 覆盖配置（测试用临时目录，避免污染用户 home）。
+//!   保留策略字段 `[audit] retention_days` / `max_total_bytes` 由维护引擎执行，
+//!   只作用于默认审计目录中按进程命名生成的审计文件。
 //! - 轮转：写新行之前，如果「现有文件大小 + 本行大小 > max_bytes」（默认 8 MiB，
 //!   配置 `[audit] max_bytes`），先把当前文件改名为 `<path>.1`，再写新行。
 //!   **只保留一份旧文件**：下一次轮转会覆盖上一份 `audit.jsonl.1`，因此可回看的历史
@@ -24,7 +26,14 @@ use serde::Serialize;
 
 /// 未配置 `[audit].max_bytes` 时的默认轮转阈值：8 MiB。
 pub const DEFAULT_MAX_BYTES: u64 = 8 * 1024 * 1024;
-
+/// 未配置 `[audit].retention_days` 时的默认跨文件保留天数。
+pub const DEFAULT_RETENTION_DAYS: u64 = 30;
+/// `[audit].retention_days` 的合法上界（0 表示关闭时间清理）。
+pub const MAX_RETENTION_DAYS: u64 = 3650;
+/// 未配置 `[audit].max_total_bytes` 时的默认跨文件总量上限：50 MiB。
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 50 * 1024 * 1024;
+/// `[audit].max_total_bytes` 的合法上界（1 TiB；0 表示关闭总量清理）。
+pub const MAX_TOTAL_BYTES_LIMIT: u64 = 1024 * 1024 * 1024 * 1024;
 /// 轮转后旧文件的后缀：只保留一份，即 `audit.jsonl.1`。
 pub const ROTATED_SUFFIX: &str = ".1";
 
@@ -33,6 +42,10 @@ pub const ROTATED_SUFFIX: &str = ".1";
 pub struct AuditSettings {
     pub path: PathBuf,
     pub max_bytes: u64,
+    /// 按修改时间清理旧审计文件的天数；`0` 表示关闭时间清理。
+    pub retention_days: u64,
+    /// 默认审计目录生成文件的总量上限；`0` 表示关闭总量清理。
+    pub max_total_bytes: u64,
 }
 
 impl Default for AuditSettings {
@@ -40,14 +53,22 @@ impl Default for AuditSettings {
         Self {
             path: default_path(),
             max_bytes: DEFAULT_MAX_BYTES,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }
     }
 }
 
 impl AuditSettings {
-    /// 从 `[audit]` 配置段构造。`path` 省略时用默认路径，`max_bytes` 省略时用 8 MiB。
-    /// 路径必须是绝对路径（允许 `~/` 开头，按本机家目录展开）。
-    pub fn from_section(path: Option<&str>, max_bytes: Option<u64>) -> Result<Self, String> {
+    /// 从 `[audit]` 配置段构造。路径、阈值为 `None` 时取默认值；
+    /// `retention_days` 与 `max_total_bytes` 合法范围分别为 `0..=3650` 与
+    /// `0..=1 TiB`，0 表示关闭对应维度的清理。
+    pub fn from_section(
+        path: Option<&str>,
+        max_bytes: Option<u64>,
+        retention_days: Option<u64>,
+        max_total_bytes: Option<u64>,
+    ) -> Result<Self, String> {
         let default = Self::default();
         let path = match path {
             Some(raw) => {
@@ -64,7 +85,30 @@ impl AuditSettings {
             Some(max_bytes) => max_bytes,
             None => default.max_bytes,
         };
-        Ok(Self { path, max_bytes })
+        let retention_days = match retention_days {
+            None => default.retention_days,
+            Some(value) if value <= MAX_RETENTION_DAYS => value,
+            Some(value) => {
+                return Err(format!(
+                    "audit.retention_days 必须在 0..={MAX_RETENTION_DAYS} 之间，收到 {value}"
+                ));
+            }
+        };
+        let max_total_bytes = match max_total_bytes {
+            None => default.max_total_bytes,
+            Some(value) if value <= MAX_TOTAL_BYTES_LIMIT => value,
+            Some(value) => {
+                return Err(format!(
+                    "audit.max_total_bytes 必须在 0..={MAX_TOTAL_BYTES_LIMIT} 之间，收到 {value}"
+                ));
+            }
+        };
+        Ok(Self {
+            path,
+            max_bytes,
+            retention_days,
+            max_total_bytes,
+        })
     }
 
     /// 应用 `SSH_BRIDGE_AUDIT` 覆盖（空值忽略）。在进程启动时调用一次。
@@ -80,13 +124,27 @@ impl AuditSettings {
     }
 }
 
-/// 审计文件的默认路径：`~/.ssh_bridge/audit-<pid>.jsonl`。每个桥进程一份，
-/// 避免多个 agent 进程共用同一文件时轮转与追加互相踩。
-pub fn default_path() -> PathBuf {
+/// ssh-bridge 默认状态根目录：`~/.ssh_bridge`（测试可用 HOME/USERPROFILE 隔离）。
+pub fn default_state_root() -> PathBuf {
     crate::config::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".ssh_bridge")
-        .join(format!("audit-{}.jsonl", std::process::id()))
+}
+
+/// 默认审计目录：`~/.ssh_bridge/audit`；跨进程保留清理只作用于这里。
+pub fn default_audit_dir() -> PathBuf {
+    default_state_root().join("audit")
+}
+
+/// 给定状态根目录与进程号时的默认审计文件路径；便于测试隔离。
+pub fn default_path_for_root(state_root: &Path, pid: u32) -> PathBuf {
+    state_root.join("audit").join(format!("audit-{pid}.jsonl"))
+}
+
+/// 审计文件的默认路径：`~/.ssh_bridge/audit/audit-<pid>.jsonl`。每个桥进程一份，
+/// 避免多个 agent 进程共用同一文件时轮转与追加互相踩。
+pub fn default_path() -> PathBuf {
+    default_path_for_root(&default_state_root(), std::process::id())
 }
 
 /// 轮转后的旧文件路径：`<path>.1`。
@@ -420,6 +478,8 @@ mod tests {
         let log = AuditLog::new(AuditSettings {
             path: temp.file(),
             max_bytes: DEFAULT_MAX_BYTES,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         });
         log.record(&record("terminal_exec", "echo hi"))
             .expect("首次写入应成功");
@@ -451,6 +511,8 @@ mod tests {
         let log = AuditLog::new(AuditSettings {
             path: temp.file(),
             max_bytes: DEFAULT_MAX_BYTES,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         });
         let mut simple = record("terminal_screen", "");
         simple.command = None;
@@ -471,6 +533,8 @@ mod tests {
         let log = AuditLog::new(AuditSettings {
             path: temp.file(),
             max_bytes: 300,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         });
         for index in 0..4 {
             log.record(&record("terminal_exec", &format!("echo {index}")))
@@ -503,6 +567,8 @@ mod tests {
         let log = Arc::new(AuditLog::new(AuditSettings {
             path: temp.file(),
             max_bytes: 1 << 20,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         }));
         std::thread::scope(|scope| {
             for index in 0..20 {
@@ -530,6 +596,8 @@ mod tests {
         let log = AuditLog::new(AuditSettings {
             path: blocker.join("audit.jsonl"),
             max_bytes: DEFAULT_MAX_BYTES,
+            retention_days: DEFAULT_RETENTION_DAYS,
+            max_total_bytes: DEFAULT_MAX_TOTAL_BYTES,
         });
 
         let error = log
@@ -547,11 +615,11 @@ mod tests {
     #[test]
     fn settings_validate_path_and_threshold() {
         assert!(
-            AuditSettings::from_section(None, Some(0)).is_err(),
+            AuditSettings::from_section(None, Some(0), None, None).is_err(),
             "max_bytes=0 应被拒绝"
         );
         assert!(
-            AuditSettings::from_section(Some("relative/audit.jsonl"), None).is_err(),
+            AuditSettings::from_section(Some("relative/audit.jsonl"), None, None, None).is_err(),
             "相对路径应被拒绝"
         );
         let absolute = if cfg!(windows) {
@@ -559,8 +627,31 @@ mod tests {
         } else {
             "/tmp/audit.jsonl"
         };
-        let settings = AuditSettings::from_section(Some(absolute), Some(64)).expect("合法配置");
+        let settings = AuditSettings::from_section(Some(absolute), Some(64), Some(0), Some(0))
+            .expect("合法配置");
         assert_eq!(settings.max_bytes, 64);
         assert_eq!(settings.path, PathBuf::from(absolute));
+        assert_eq!(settings.retention_days, 0);
+        assert_eq!(settings.max_total_bytes, 0);
+
+        let defaults = AuditSettings::from_section(None, None, None, None).expect("默认配置");
+        assert_eq!(defaults.retention_days, DEFAULT_RETENTION_DAYS);
+        assert_eq!(defaults.max_total_bytes, DEFAULT_MAX_TOTAL_BYTES);
+        assert!(
+            defaults
+                .path
+                .ends_with(Path::new("audit").join(format!("audit-{}.jsonl", std::process::id())))
+        );
+        assert!(AuditSettings::from_section(None, None, Some(MAX_RETENTION_DAYS), None).is_ok());
+        assert!(AuditSettings::from_section(None, None, None, Some(MAX_TOTAL_BYTES_LIMIT)).is_ok());
+        let error = AuditSettings::from_section(None, None, Some(MAX_RETENTION_DAYS + 1), None)
+            .expect_err("超过 retention_days 上界必须报错");
+        assert!(
+            error.contains("retention_days") && error.contains("3650"),
+            "{error}"
+        );
+        let error = AuditSettings::from_section(None, None, None, Some(MAX_TOTAL_BYTES_LIMIT + 1))
+            .expect_err("超过 max_total_bytes 上界必须报错");
+        assert!(error.contains("max_total_bytes"), "{error}");
     }
 }
